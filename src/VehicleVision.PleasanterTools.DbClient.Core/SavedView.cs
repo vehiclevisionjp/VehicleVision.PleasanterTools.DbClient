@@ -13,7 +13,8 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
     ];
 
     public static SavedView? Load(
-        string settings, PleasanterTable table, int viewId, int userId, int deptId, string groupsJson, string userZone)
+        string settings, PleasanterTable table, int viewId, int userId, int deptId, string groupsJson, string userZone,
+        DateTimeOffset? now = null, int minimumTimeMilliseconds = 3)
     {
         using var json = JsonDocument.Parse(settings);
         var root = json.RootElement;
@@ -47,9 +48,10 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
         ValidateGrid(root, projected);
 
         var searchTypes = Property(view, "ColumnFilterSearchTypes");
+        var relativeDates = new RelativeDates(userZone, now ?? DateTimeOffset.UtcNow, minimumTimeMilliseconds);
         var filters = Object(Property(view, "ColumnFilterHash"))
             .Where(filter => HasValue(filter.Value))
-            .Select(filter => ReadFilter(root, table, filter, searchTypes, userZone))
+            .Select(filter => ReadFilter(root, table, filter, searchTypes, relativeDates))
             .ToArray();
         var sorts = Object(Property(view, "ColumnSorterHash"))
             .Select(sort => ReadSort(sort))
@@ -94,7 +96,7 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
     };
 
     private static PleasanterColumnFilter ReadFilter(
-        JsonElement settings, PleasanterTable table, JsonProperty filter, JsonElement searchTypes, string userZone)
+        JsonElement settings, PleasanterTable table, JsonProperty filter, JsonElement searchTypes, RelativeDates relativeDates)
     {
         var kind = ViewQuery.StandardKind(table, filter.Name) ?? ExtendedColumn.Parse(filter.Name).Kind;
         var text = kind is "Text" or "Class" or "Description";
@@ -107,7 +109,9 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
             : null;
         var source = list?.RootElement ?? filter.Value;
         var values = multiple && source.ValueKind == JsonValueKind.Array ? Array(source).Select(ValueText) : [ValueText(source)];
-        var conditions = values.Select(value => ReadCondition(kind, value, textOperator, userZone)).ToArray();
+        var shiftCompletionDate = filter.Name == "CompletionTime"
+            && Property(Column(settings, filter.Name), "EditorFormat").ToString() is not ("Ymdhm" or "Ymdhms");
+        var conditions = values.Select(value => ReadCondition(kind, value, textOperator, relativeDates, shiftCompletionDate)).ToArray();
         if (conditions.Length == 0)
         {
             throw new NotSupportedException("保存済みビューに空の列条件が含まれています。");
@@ -118,9 +122,7 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
     private static (PleasanterFilterOperator Operator, bool Multiple) TextMode(
         JsonElement settings, JsonElement searchTypes, string name)
     {
-        var column = Array(Property(settings, "Columns"))
-            .FirstOrDefault(item => Property(item, "ColumnName") is { ValueKind: JsonValueKind.String } columnName
-                && columnName.ValueEquals(name));
+        var column = Column(settings, name);
         var hasChoices = HasValue(Property(column, "ChoicesText"));
         var mode = Property(searchTypes, name);
         if (mode.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
@@ -143,7 +145,12 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
         };
     }
 
-    private static PleasanterFilterValue ReadCondition(string kind, string value, PleasanterFilterOperator textOperator, string userZone)
+    private static JsonElement Column(JsonElement settings, string name) => Array(Property(settings, "Columns"))
+        .FirstOrDefault(item => Property(item, "ColumnName") is { ValueKind: JsonValueKind.String } columnName
+            && columnName.ValueEquals(name));
+
+    private static PleasanterFilterValue ReadCondition(
+        string kind, string value, PleasanterFilterOperator textOperator, RelativeDates relativeDates, bool shiftCompletionDate)
     {
         if (string.IsNullOrWhiteSpace(value))
         {
@@ -164,6 +171,11 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
         }
 
         var bounds = value.Split(',', 2, StringSplitOptions.TrimEntries);
+        if (kind == "Date" && relativeDates.Resolve(bounds[0], shiftCompletionDate) is { } relative)
+        {
+            return relative;
+        }
+        var userZone = relativeDates.ZoneId;
         if (bounds.Length == 1)
         {
             return new(kind == "Date" ? PleasanterFilterOperator.AtLeast : PleasanterFilterOperator.Equal,
@@ -236,4 +248,52 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
 
     private static IEnumerable<JsonProperty> Object(JsonElement value) =>
         value.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null ? [] : value.EnumerateObject();
+
+    private readonly record struct RelativeDates(string ZoneId, DateTimeOffset Now, int MinimumTimeMilliseconds)
+    {
+        public PleasanterFilterValue? Resolve(string value, bool shiftCompletionDate)
+        {
+            if (value is not ("Today" or "ThisMonth" or "ThisYear"))
+            {
+                return null;
+            }
+            if (string.IsNullOrWhiteSpace(ZoneId))
+            {
+                throw new NotSupportedException("相対日付のフィルタには利用者のタイムゾーンが必要です。");
+            }
+
+            var zone = TimeZoneInfo.FindSystemTimeZoneById(ZoneId.Trim());
+            var day = TimeZoneInfo.ConvertTime(Now, zone).Date;
+            var (first, next) = value switch
+            {
+                "Today" => (day, day.AddDays(1)),
+                "ThisMonth" => Month(day),
+                _ => (new DateTime(day.Year, 1, 1), new DateTime(day.Year + 1, 1, 1))
+            };
+            if (shiftCompletionDate)
+            {
+                // 日付だけを入力する完了日時列は、保存時刻を翌日の境界で比較する。
+                first = first.AddDays(1);
+                next = next.AddDays(1);
+            }
+            var last = next.AddMilliseconds(-MinimumTimeMilliseconds);
+            // 標準 API は期間末の補正後に、比較条件を秒単位の日時に変換する。
+            last = last.AddTicks(-(last.Ticks % TimeSpan.TicksPerSecond));
+            return new(PleasanterFilterOperator.Between, ToInstant(first, zone), ToInstant(last, zone));
+        }
+
+        private static (DateTime First, DateTime Next) Month(DateTime day)
+        {
+            var first = new DateTime(day.Year, day.Month, 1);
+            return (first, first.AddMonths(1));
+        }
+
+        private static DateTimeOffset ToInstant(DateTime wallTime, TimeZoneInfo zone)
+        {
+            // 日の境界が夏時間で欠ける場合も、Pleasanter の既定オフセットで評価する。
+            return zone.IsInvalidTime(wallTime)
+                ? new DateTimeOffset(wallTime, zone.BaseUtcOffset)
+                : new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(wallTime, zone));
+        }
+    }
 }
