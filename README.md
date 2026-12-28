@@ -123,6 +123,12 @@ var page = await client.ReadSavedViewAsync(
 
 保存済みビューのソータに単一選択のリンク項目を指定すると、表示形式にかかわらず、閲覧可能なリンク先タイトルで並び替えます。閲覧できないタイトルは空として扱い、後続のソータを適用します。これらのビューを読み取る DB ロールには、`Items.ReferenceId`、`SiteId`、`ReferenceType`、`Title` の SELECT 権限が必要です。タイトルに担当者などのレコード別読取り制御がある場合は、リンク先テーブルの対応する列も参照します。
 
+#### リンク先テーブルの項目
+
+保存済みビューで、単一選択の分類項目を通じて直接リンクしている Issues・Results の列を、一覧・フィルタ・ソータに指定できます。`ClassB~12345,NumA` のように、標準 API と同じ項目名で返します。リンク元の分類項目とリンク先のレコード・項目を閲覧できる場合に値を返し、条件にもその値を使います。閲覧できない値は一覧から省略し、絞り込みの一致条件やソートキーに使いません。数値・日時などの変換は既存の保存済みビューと同じです。 [一覧画面の項目の設定](https://www.pleasanter.org/ja/manual/table-management-grid-columns)
+
+DB の読取り用ロールには、リンク元の分類列に加え、`Links.SourceId`、`Links.DestinationId`、リンク先テーブルのレコード ID・サイト ID と参照する列の SELECT 権限が必要です。レコード内の担当者などを使う項目権限がある場合は、その担当者列も参照します。
+
 ビューに保存された検索キーワードは、テーブルの検索方式に従って既存の `Items` の検索データに適用します。全文検索を選んだテーブルでは PostgreSQL の `pg_trgm`、SQL Server の全文検索、MySQL の FULLTEXT インデックスが必要です。並び順や返却項目はビューに従います。
 
 レコード検索には Pleasanter が作成した検索データを使います。項目の読取り権限や検索対象の設定を変更したら、Pleasanter で検索インデックスを再構築してください。DB の読み取り用ロールには `Items.ReferenceId` と、検索方式に応じて `Items.FullText` または `Items.Title` の参照権限が必要です。横断検索には Pleasanter の画面を利用してください。 [検索方式](https://www.pleasanter.org/ja/manual/managers-guide/manage-table/search/table-management-search-type/) · [検索データの設定](https://www.pleasanter.org/ja/manual/managers-guide/manage-table/search/fulltext-settings/)

@@ -17,14 +17,16 @@ internal sealed partial class ExtendedColumn
     private readonly string kind;
     private readonly bool link;
 
-    private ExtendedColumn(string name, string kind, bool link = false)
+    private ExtendedColumn(string name, string kind, bool link = false, LinkedField? joined = null)
     {
         Name = name;
         this.kind = kind;
         this.link = link;
+        Joined = joined;
     }
 
     public string Name { get; }
+    public LinkedField? Joined { get; }
     internal string Kind => kind;
 
     public static ExtendedColumn Parse(string name)
@@ -39,6 +41,8 @@ internal sealed partial class ExtendedColumn
     internal static bool IsAttachment(string name) => AttachmentName().IsMatch(name);
 
     internal static ExtendedColumn FromAttachment(string name) => new(name, "Attachments");
+
+    internal static ExtendedColumn FromJoined(LinkedField field) => new(field.Name, field.Storage.Kind, joined: field);
 
     internal static ExtendedColumn ParseGridColumn(PleasanterTable table, string name, bool link = false)
     {
@@ -58,9 +62,8 @@ internal sealed partial class ExtendedColumn
         ? "r.\"WorkValue\" * (1 - r.\"ProgressRate\" / 100.0) AS \"RemainingWorkValue\""
         : $"r.\"{Name}\"";
 
-    internal IEnumerable<ExtendedColumn> StorageColumns() => Name == "RemainingWorkValue"
-        ? [new("WorkValue", "Num"), new("ProgressRate", "Num")]
-        : [this];
+    internal IEnumerable<ExtendedColumn> StorageColumns() => Joined is { } joined ? [Parse(joined.Source)]
+        : Name == "RemainingWorkValue" ? [new("WorkValue", "Num"), new("ProgressRate", "Num")] : [this];
 
     [GeneratedRegex(@"\A(Class|Num|Date|Description|Check)(?:[A-Z]|(?!000)[0-9]{3}|[1-9][0-9]{3})\z")]
     private static partial Regex ColumnName();
@@ -155,6 +158,14 @@ internal sealed partial class ExtendedColumn
                     || (access.Allows("WorkValue", recordUsers) && access.Allows("ProgressRate", recordUsers))))
             {
                 var ordinal = index + firstOrdinal;
+                if (field.Joined is not null)
+                {
+                    if (linkTitles is not null && Convert.ToInt32(reader.GetValue(reader.GetOrdinal(linkTitles.VisibilityAlias(field.Name)))) != 0)
+                    {
+                        values.Add(field.Name, field.GetValue(reader, ordinal, times, settings, savedGrid));
+                    }
+                    continue;
+                }
                 if (linkTitles?.Displays(field.Name) == true)
                 {
                     values.Add(field.Name, linkTitles.DisplaysMultiple(field.Name)
@@ -175,7 +186,7 @@ internal sealed partial class ExtendedColumn
     {
         if (reader.IsDBNull(ordinal))
         {
-            return link ? "" : null;
+            return link || (Joined is not null && kind is "Class" or "Description" or "Text") ? "" : null;
         }
 
         return kind switch
