@@ -144,7 +144,7 @@ internal sealed partial class ExtendedColumn
 
     public static IReadOnlyDictionary<string, object?> ReadFields(
         DbDataReader reader, IReadOnlyList<ExtendedColumn> fields, SiteColumns settings, RecordTimeConverter times,
-        ColumnReadAccess access, RecordUser recordUsers, int firstOrdinal, bool savedGrid = false)
+        ColumnReadAccess access, RecordUser recordUsers, int firstOrdinal, bool savedGrid = false, LinkTitles? linkTitles = null)
     {
         var values = new Dictionary<string, object?>(StringComparer.Ordinal);
         for (var index = 0; index < fields.Count; index++)
@@ -154,7 +154,17 @@ internal sealed partial class ExtendedColumn
                 && (field.Name != "RemainingWorkValue"
                     || (access.Allows("WorkValue", recordUsers) && access.Allows("ProgressRate", recordUsers))))
             {
-                values.Add(field.Name, field.GetValue(reader, index + firstOrdinal, times, settings, savedGrid));
+                var ordinal = index + firstOrdinal;
+                if (linkTitles?.Displays(field.Name) == true)
+                {
+                    values.Add(field.Name, linkTitles.DisplaysMultiple(field.Name)
+                        ? reader.IsDBNull(ordinal) ? "" : LinkTitles.ReadMultiple(reader.GetString(ordinal))
+                        : reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal));
+                }
+                else
+                {
+                    values.Add(field.Name, field.GetValue(reader, ordinal, times, settings, savedGrid));
+                }
             }
         }
 
