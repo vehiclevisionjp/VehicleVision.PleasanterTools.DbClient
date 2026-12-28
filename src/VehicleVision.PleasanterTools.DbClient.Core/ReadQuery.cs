@@ -4,6 +4,8 @@ internal sealed class ReadQuery
 {
     private readonly string issues;
     private readonly string results;
+    private readonly string issueById;
+    private readonly string resultById;
     private readonly bool mysql;
 
     public string? Schema { get; }
@@ -26,16 +28,24 @@ internal sealed class ReadQuery
 
         Schema = schema;
         mysql = dbms == PleasanterDbms.MySql;
-        issues = Build(dbms, schema, "Issues", "IssueId", readDatabaseTimeZone);
-        results = Build(dbms, schema, "Results", "ResultId", readDatabaseTimeZone);
+        issues = Build(dbms, schema, "Issues", "IssueId", readDatabaseTimeZone, individual: false);
+        results = Build(dbms, schema, "Results", "ResultId", readDatabaseTimeZone, individual: false);
+        issueById = Build(dbms, schema, "Issues", "IssueId", readDatabaseTimeZone, individual: true);
+        resultById = Build(dbms, schema, "Results", "ResultId", readDatabaseTimeZone, individual: true);
     }
 
     public string For(PleasanterTable table, IReadOnlyList<ExtendedColumn>? fields = null)
+        => For(table, fields, individual: false);
+
+    public string ForRecord(PleasanterTable table, IReadOnlyList<ExtendedColumn> fields)
+        => For(table, fields, individual: true);
+
+    private string For(PleasanterTable table, IReadOnlyList<ExtendedColumn>? fields, bool individual)
     {
         var template = table switch
         {
-            PleasanterTable.Issues => issues,
-            PleasanterTable.Results => results,
+            PleasanterTable.Issues => individual ? issueById : issues,
+            PleasanterTable.Results => individual ? resultById : results,
             _ => throw new ArgumentOutOfRangeException(nameof(table))
         };
         var projection = fields is { Count: > 0 }
@@ -45,7 +55,8 @@ internal sealed class ReadQuery
         return mysql ? sql.Replace('"', '`') : sql;
     }
 
-    private static string Build(PleasanterDbms dbms, string? schema, string table, string id, bool readDatabaseTimeZone)
+    private static string Build(
+        PleasanterDbms dbms, string? schema, string table, string id, bool readDatabaseTimeZone, bool individual)
     {
         var pg = dbms == PleasanterDbms.PostgreSql;
         var sqlServer = dbms == PleasanterDbms.SqlServer;
@@ -120,6 +131,19 @@ internal sealed class ReadQuery
             permissionLimit = $"CAST({permissionLimit} AS bigint)";
         }
 
+        const string siteRead = """(sa."PermissionMask" & 1) = 1""";
+        var scope = individual ? $"""
+            r."{id}" = @record AND ({siteRead} OR EXISTS (
+                SELECT 1 FROM {qualifier}"Permissions" a
+                WHERE a."ReferenceId" = r."{id}"
+                    AND (a."PermissionType" & 1) = 1 AND {MatchesPrincipal()}
+            ))
+            """ : $"""r."{id}" > @after AND {siteRead}""";
+        var paging = individual ? "" : $"""
+            ORDER BY r."{id}"
+            {(sqlServer ? "OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY" : "LIMIT @take OFFSET @offset")}
+            """;
+
         return $"""
             {prefix}
             WITH principal AS (
@@ -149,26 +173,26 @@ internal sealed class ReadQuery
                 FROM target t CROSS JOIN principal p
                 JOIN {qualifier}"Permissions" a ON a."ReferenceId" = t."PermissionSiteId"
                 WHERE {MatchesPrincipal()}
+            ), page AS (
+                SELECT r."{id}" AS "RecordId", r."Title", r."CreatedTime", r."UpdatedTime",
+                    p."TimeZone", {zone} AS "DatabaseTimeZone", t."SiteSettings", p."DeptId",
+                    (SELECT {groups} FROM membership m) AS "Membership",
+                    sa."PermissionMask" & {permissionLimit} AS "ColumnPermissionMask",
+                    CASE WHEN r."Manager" = @user THEN {(int)RecordUser.Manager} ELSE 0 END
+                        + CASE WHEN r."Owner" = @user THEN {(int)RecordUser.Owner} ELSE 0 END
+                        + CASE WHEN r."Creator" = @user THEN {(int)RecordUser.Creator} ELSE 0 END
+                        + CASE WHEN r."Updator" = @user THEN {(int)RecordUser.Updator} ELSE 0 END AS "RecordUsers"/*FIELDS*/
+                FROM target t
+                CROSS JOIN principal p
+                CROSS JOIN site_access sa
+                JOIN {qualifier}"{table}" r ON r."SiteId" = t."SiteId"
+                WHERE {scope}
+                {paging}
             )
-            SELECT r."{id}", r."Title", r."CreatedTime", r."UpdatedTime", p."TimeZone", {zone},
-                t."SiteSettings", p."DeptId", (SELECT {groups} FROM membership m),
-                sa."PermissionMask" & {permissionLimit},
-                CASE WHEN r."Manager" = @user THEN {(int)RecordUser.Manager} ELSE 0 END
-                    + CASE WHEN r."Owner" = @user THEN {(int)RecordUser.Owner} ELSE 0 END
-                    + CASE WHEN r."Creator" = @user THEN {(int)RecordUser.Creator} ELSE 0 END
-                    + CASE WHEN r."Updator" = @user THEN {(int)RecordUser.Updator} ELSE 0 END/*FIELDS*/
-            FROM target t
-            CROSS JOIN principal p
-            CROSS JOIN site_access sa
-            JOIN {qualifier}"{table}" r ON r."SiteId" = t."SiteId"
-            WHERE r."{id}" > @after
-                AND ((sa."PermissionMask" & 1) = 1 OR EXISTS (
-                    SELECT 1 FROM {qualifier}"Permissions" a
-                    WHERE a."ReferenceId" = r."{id}"
-                        AND (a."PermissionType" & 1) = 1 AND {MatchesPrincipal()}
-                ))
-            ORDER BY r."{id}"
-            {(sqlServer ? "OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY" : "LIMIT @take OFFSET @offset")};
+            SELECT page.*, CASE WHEN {siteRead} THEN 1 ELSE 0 END AS "SiteReadable"
+            FROM site_access sa
+            LEFT JOIN page ON 1 = 1
+            ORDER BY page."RecordId";
             """;
     }
 

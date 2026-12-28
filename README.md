@@ -60,9 +60,22 @@ MySQL は接続セッションの `time_zone` を使います。名前付きゾ�
 
 ## ページ取得
 
+一覧にはサイトの読取り権限が必要です。レコード単位の読取り権限だけを持つ利用者の一覧は `Status = PleasanterPageStatus.NotFound` で、`Records` は空です。閲覧できるサイトでページに含まれるレコードがない場合は `Status = PleasanterPageStatus.Ok` です。
+
 権限の確認とデータ取得を単一の SELECT で行います。次ページには `NextAfterId` を `afterId` として渡してください。権限はページごとに評価します。件数の事前集計を省き、設定したページサイズより 1 件だけ多く取得して次ページの有無を判定します。本番データでの応答時間は、DB との通信距離、対象レコード数、実行計画に依存します。
 
 レコード ID に読取り制御があるサイトでは、次ページの情報を `NextOffset` で返します。その値を `ReadPageAtOffsetAsync` の `offset` に渡し、同じ利用者・サイト・列指定で続きのページを取得してください。途中でレコードや権限が変わる場合、オフセットで取得するページの境界も変わります。
+
+## 個別取得
+
+```csharp
+var record = await client.ReadRecordAsync(
+    new PleasanterUser(verifiedTenantId, verifiedUserId),
+    siteId, recordId, columns: ["ClassA", "NumA"],
+    cancellationToken: cancellationToken);
+```
+
+サイトまたは対象レコードに読取り権限がある場合に、閲覧可能な項目を返します。対象サイトにレコードが存在しない場合や、閲覧できない場合は `null` を返します。HTTP API に組み込む場合は、一覧の `NotFound` と個別取得の `null` を HTTP 404 に対応させます。
 
 参照（2026-12-28） [Pleasanter のアクセス制御](https://pleasanter.org/ja/manual/users-guide/access-control/access-controls/) · [SQL Server のスナップショット設定](https://learn.microsoft.com/en-us/sql/t-sql/statements/alter-database-transact-sql-set-options) · [SQL Server の CURRENT_TIMEZONE_ID](https://learn.microsoft.com/en-us/sql/t-sql/functions/current-timezone-id-transact-sql) · [PostgreSQL のタイムゾーン設定](https://www.postgresql.org/docs/current/runtime-config-client.html)
 
