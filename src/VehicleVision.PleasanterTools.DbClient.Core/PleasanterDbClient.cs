@@ -1,9 +1,11 @@
+using System.Collections.Concurrent;
+using System.Collections.ObjectModel;
 using System.Data;
 using System.Data.Common;
 
 namespace VehicleVision.PleasanterTools.DbClient;
 
-public enum PleasanterDbms { PostgreSql, SqlServer }
+public enum PleasanterDbms { PostgreSql, SqlServer, MySql }
 
 public enum PleasanterTable { Issues, Results }
 
@@ -15,7 +17,13 @@ public readonly record struct PleasanterUser(int TenantId, int UserId);
 /// <summary>サーバー側の設定で DB 直結を許可したサイト。</summary>
 public readonly record struct PleasanterSite(int TenantId, long SiteId, PleasanterTable Table);
 
-public sealed record PleasanterRecord(long Id, string? Title, DateTimeOffset CreatedTime, DateTimeOffset UpdatedTime);
+public sealed record PleasanterRecord(long Id, string? Title, DateTimeOffset CreatedTime, DateTimeOffset UpdatedTime)
+{
+    private static readonly IReadOnlyDictionary<string, object?> EmptyFields =
+        new ReadOnlyDictionary<string, object?>(new Dictionary<string, object?>());
+
+    public IReadOnlyDictionary<string, object?> Fields { get; init; } = EmptyFields;
+}
 
 public sealed record PleasanterPage(IReadOnlyList<PleasanterRecord> Records, long? NextAfterId);
 
@@ -23,7 +31,7 @@ public sealed record PleasanterPage(IReadOnlyList<PleasanterRecord> Records, lon
 /// <param name="dbms">接続先の種類。</param>
 /// <param name="createConnection">開いていない読み取り専用接続を毎回生成する関数。</param>
 /// <param name="allowedSites">アプリの管理者が DB 直結を許可したサイト。</param>
-/// <param name="schema">省略時は PostgreSQL で public、SQL Server で dbo。</param>
+/// <param name="schema">省略時は PostgreSQL で public、SQL Server で dbo、MySQL で接続の既定データベース。</param>
 /// <param name="databaseTimeZone">DB のタイムゾーンを明示する場合に指定する。省略時は DB から取得する。</param>
 /// <param name="storedTimeZone">保存時刻のタイムゾーンが DB のタイムゾーンと異なる場合に指定する。</param>
 public sealed class PleasanterDbClient(
@@ -41,11 +49,23 @@ public sealed class PleasanterDbClient(
         .ToDictionary(site => (site.TenantId, site.SiteId), site => site.Table);
 
     private readonly ReadQuery query = new(dbms, schema, readDatabaseTimeZone: databaseTimeZone is null);
+    private readonly ConcurrentDictionary<PleasanterTable, Dictionary<string, string>> columnTypes = new();
 
     /// <summary>閲覧可能なレコードの次のページを取得する。</summary>
+    public Task<PleasanterPage> ReadPageAsync(
+        PleasanterUser user,
+        long siteId,
+        long afterId = 0,
+        int pageSize = 100,
+        PleasanterTimeZone timeZone = PleasanterTimeZone.User,
+        CancellationToken cancellationToken = default) =>
+        ReadPageAsync(user, siteId, [], afterId, pageSize, timeZone, cancellationToken);
+
+    /// <summary>指定した追加項目と共に、閲覧可能なレコードの次のページを取得する。</summary>
     public async Task<PleasanterPage> ReadPageAsync(
         PleasanterUser user,
         long siteId,
+        IReadOnlyCollection<string> columns,
         long afterId = 0,
         int pageSize = 100,
         PleasanterTimeZone timeZone = PleasanterTimeZone.User,
@@ -57,6 +77,7 @@ public sealed class PleasanterDbClient(
         ArgumentOutOfRangeException.ThrowIfNegative(afterId);
         ArgumentOutOfRangeException.ThrowIfLessThan(pageSize, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(pageSize, 1000);
+        ArgumentNullException.ThrowIfNull(columns);
         if (timeZone is not (PleasanterTimeZone.User or PleasanterTimeZone.Database))
         {
             throw new ArgumentOutOfRangeException(nameof(timeZone));
@@ -74,10 +95,23 @@ public sealed class PleasanterDbClient(
             throw new InvalidOperationException("DB 直結クライアントはアンビエントトランザクションの外で呼び出してください。");
         }
 
+        var fields = columns.Distinct(StringComparer.Ordinal).Select(ExtendedColumn.Parse).ToArray();
         await using var connection = createConnection();
         await connection.OpenAsync(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = query.For(table);
+        command.CommandText = query.For(table, fields);
+        if (fields.Length > 0)
+        {
+            var types = await GetColumnTypesAsync(connection, table, cancellationToken);
+            foreach (var field in fields)
+            {
+                if (!types.TryGetValue(field.Name, out var dataType) || !field.MatchesType(dataType))
+                {
+                    throw new ArgumentException($"DB に対応する型の列が見つかりません: {field.Name}", nameof(columns));
+                }
+            }
+        }
+
         AddParameter(command, "@tenant", DbType.Int32, user.TenantId);
         AddParameter(command, "@user", DbType.Int32, user.UserId);
         AddParameter(command, "@site", DbType.Int64, siteId);
@@ -87,6 +121,7 @@ public sealed class PleasanterDbClient(
         var records = new List<PleasanterRecord>(pageSize);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         RecordTimeConverter? timeConverter = null;
+        HashSet<string>? enabled = null;
         while (await reader.ReadAsync(cancellationToken))
         {
             if (records.Count == pageSize)
@@ -95,15 +130,53 @@ public sealed class PleasanterDbClient(
             }
 
             timeConverter ??= new(
-                databaseTimeZone ?? TimeZoneInfo.FindSystemTimeZoneById(reader.GetString(5)),
+                databaseTimeZone ?? RecordTimeConverter.ResolveDatabaseZone(reader.GetString(5)),
                 storedTimeZone,
                 timeZone == PleasanterTimeZone.User && !reader.IsDBNull(4) ? reader.GetString(4) : null);
-            records.Add(new(
+            var record = new PleasanterRecord(
                 reader.GetInt64(0), reader.IsDBNull(1) ? null : reader.GetString(1),
-                timeConverter.Convert(reader.GetDateTime(2)), timeConverter.Convert(reader.GetDateTime(3))));
+                timeConverter.Convert(reader.GetDateTime(2)), timeConverter.Convert(reader.GetDateTime(3)));
+            if (fields.Length > 0)
+            {
+                enabled ??= ExtendedColumn.ReadEnabledNames(reader.GetString(6));
+                record = record with { Fields = ExtendedColumn.ReadFields(reader, fields, enabled, timeConverter) };
+            }
+
+            records.Add(record);
         }
 
         return new(records.AsReadOnly(), null);
+    }
+
+    private async Task<Dictionary<string, string>> GetColumnTypesAsync(
+        DbConnection connection, PleasanterTable table, CancellationToken cancellationToken)
+    {
+        if (columnTypes.TryGetValue(table, out var types))
+        {
+            return types;
+        }
+
+        await using var command = connection.CreateCommand();
+        var scope = query.Schema is null ? "DATABASE()" : "@schema";
+        command.CommandText = $"""
+            SELECT COLUMN_NAME, DATA_TYPE
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = {scope} AND TABLE_NAME = @table
+            """;
+        if (query.Schema is not null)
+        {
+            AddParameter(command, "@schema", DbType.String, query.Schema);
+        }
+
+        AddParameter(command, "@table", DbType.String, table.ToString());
+        types = new(StringComparer.Ordinal);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            types.Add(reader.GetString(0), reader.GetString(1));
+        }
+
+        return columnTypes.GetOrAdd(table, types);
     }
 
     private static void AddParameter(DbCommand command, string name, DbType type, object value)
