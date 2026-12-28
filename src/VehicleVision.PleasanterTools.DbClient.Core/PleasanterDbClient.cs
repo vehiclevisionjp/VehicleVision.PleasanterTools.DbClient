@@ -232,8 +232,7 @@ public sealed class PleasanterDbClient(
                 viewQuery = new(dbms, table, savedView.Query);
                 viewQuery.ConfigureLinkTitles(savedView.Grid, DisplayLinkTitles);
             }
-            viewQuery!.Authorize(settings, new(settings, user.UserId, department, groups, mask), savedView?.Grid, SearchDocuments);
-            if (viewQuery.LinkTitles is { } titles)
+            if (viewQuery!.LinkTitles is { } titles)
             {
                 await using var linkContext = connection.CreateCommand();
                 linkContext.CommandText = query.ForLinkContext(table, titles);
@@ -252,7 +251,13 @@ public sealed class PleasanterDbClient(
                 {
                     AddParameter(command, parameter.Name, parameter.Type, parameter.Value);
                 }
+                if (savedView?.LinkedFilters is { } linkedFilters)
+                {
+                    var complete = savedView.Query with { Filters = savedView.Query.Filters.Concat(linkedFilters(titles)).ToArray() };
+                    viewQuery = new(dbms, table, complete, titles);
+                }
             }
+            viewQuery.Authorize(settings, new(settings, user.UserId, department, groups, mask), savedView?.Grid, SearchDocuments);
             var storageZone = storedTimeZone ?? databaseTimeZone ?? RecordTimeConverter.ResolveDatabaseZone(databaseZone);
             command.CommandText = query.ForView(table, fields, viewQuery);
             AddParameter(command, "@viewSettings", DbType.String, settings);
@@ -280,6 +285,20 @@ public sealed class PleasanterDbClient(
                 if (!types.TryGetValue(field.Name, out var dataType) || !field.MatchesType(dataType))
                 {
                     throw new ArgumentException($"DB に対応する型の列が見つかりません: {field.Name}", nameof(columns));
+                }
+            }
+        }
+        if (viewQuery?.LinkTitles is { } linked)
+        {
+            foreach (var group in linked.StorageColumns().DistinctBy(field => (field.Table, field.Column.Name)).GroupBy(field => field.Table))
+            {
+                var types = await GetColumnTypesAsync(connection, group.Key, cancellationToken);
+                foreach (var field in group)
+                {
+                    if (!types.TryGetValue(field.Column.Name, out var dataType) || !field.Column.MatchesType(dataType))
+                    {
+                        throw new ArgumentException($"リンク先に対応する型の列が見つかりません: {field.Column.Name}", nameof(columns));
+                    }
                 }
             }
         }

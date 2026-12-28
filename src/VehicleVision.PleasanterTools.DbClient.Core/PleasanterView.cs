@@ -11,6 +11,7 @@ public sealed record PleasanterView
     public IReadOnlyList<PleasanterSort> Sorts { get; init; } = [];
     internal SavedSearch? Search { get; init; }
     internal IReadOnlyDictionary<string, SavedLink>? LinkColumns { get; init; }
+    internal IReadOnlyDictionary<string, LinkedField> JoinedFields { get; init; } = new Dictionary<string, LinkedField>();
 }
 
 /// <summary>同じ列に対し、いずれかの値条件に一致するレコードを取得する。</summary>
@@ -39,6 +40,7 @@ internal sealed class ViewQuery
     private readonly string id;
     private readonly SavedSearch? search;
     private readonly IReadOnlyDictionary<string, SavedLink>? linkColumns;
+    private readonly IReadOnlyDictionary<string, LinkedField> joinedFields;
     private SavedSearch.SearchPlan? searchPlan;
     private AttachmentSearch? attachmentSearch;
 
@@ -47,11 +49,13 @@ internal sealed class ViewQuery
     public LinkTitles? LinkTitles { get; private set; }
     public bool RequiresItems => searchPlan is { Values.Length: > 0 } || sorts.Any(sort => sort.Column == "Title");
 
-    public ViewQuery(PleasanterDbms dbms, PleasanterTable table, PleasanterView view)
+    public ViewQuery(PleasanterDbms dbms, PleasanterTable table, PleasanterView view, LinkTitles? linkTitles = null)
     {
         this.dbms = dbms;
         search = view.Search;
         linkColumns = view.LinkColumns;
+        joinedFields = view.JoinedFields;
+        LinkTitles = linkTitles;
         searchPlan = search?.Compile(dbms);
         id = table == PleasanterTable.Issues ? "IssueId" : "ResultId";
         filters = view.Filters.Select(filter => filter with { AnyOf = filter.AnyOf.ToArray() }).ToArray();
@@ -65,7 +69,11 @@ internal sealed class ViewQuery
         var extended = new List<ExtendedColumn>();
         foreach (var name in filters.Select(filter => filter.Column).Concat(requestedSorts.Select(sort => sort.Column)).Distinct())
         {
-            var kind = StandardKind(table, name);
+            if (joinedFields.TryGetValue(name, out var joinedField))
+            {
+                extended.Add(ExtendedColumn.Parse(joinedField.Source));
+            }
+            var kind = joinedFields.GetValueOrDefault(name)?.Storage.Kind ?? StandardKind(table, name);
             if (kind is null)
             {
                 var column = ExtendedColumn.Parse(name);
@@ -121,12 +129,17 @@ internal sealed class ViewQuery
                 searchPlan = search.Compile(dbms, attachmentSearch);
             }
         }
-        if (kinds.Keys.Any(name => !access.Allows(name, RecordUser.None))
+        if (kinds.Keys.Any(name => !joinedFields.ContainsKey(name) && !access.Allows(name, RecordUser.None))
             || (sorts.TakeWhile(sort => sort.Column != id).Any(sort => sort.Column == "UpdatedTime")
                 && !access.Allows("UpdatedTime", RecordUser.None))
             || ExtendedColumns.Any(column => !siteColumns.Enabled.Contains(column.Name) && savedGrid?.Contains(column.Name) != true))
         {
             throw new ArgumentException("フィルタまたは並び順に利用できない項目が指定されました。", "view");
+        }
+        if (LinkTitles is { } linked)
+        {
+            linked.AuthorizeSource(access);
+            nullableNumbers.UnionWith(linked.NullableNumbers());
         }
 
         // 保存済みビューでは解析済みのリンク条件を使う。
@@ -197,9 +210,9 @@ internal sealed class ViewQuery
         }
         var projection = display ? grid.Where(linkColumns.ContainsKey).ToArray() : [];
         var order = sorts.Select(sort => sort.Column).Where(linkColumns.ContainsKey).ToArray();
-        if (projection.Length > 0 || order.Length > 0)
+        if (projection.Length > 0 || order.Length > 0 || joinedFields.Count > 0)
         {
-            LinkTitles = new(dbms, linkColumns, projection, order);
+            LinkTitles = new(dbms, linkColumns, projection, order, joinedFields);
         }
     }
 
@@ -239,7 +252,12 @@ internal sealed class ViewQuery
 
     private string FilterExpression(string column, PleasanterFilterValue condition, int index)
     {
-        var field = $"r.\"{column}\"";
+        var joined = joinedFields.ContainsKey(column);
+        if (joined && LinkTitles!.FieldVisible(column) == "1 = 0")
+        {
+            return "1 = 0";
+        }
+        var field = joined ? LinkTitles!.FieldValue(column) : $"r.\"{column}\"";
         if (condition.LinkBlank != LinkBlankMatch.None)
         {
             return condition.LinkBlank == LinkBlankMatch.EmptySelection
@@ -257,7 +275,11 @@ internal sealed class ViewQuery
         };
         var matchesNull = kinds[column] == "Check" && condition.Value is false
             || (kinds[column] == "Num" && !nullableNumbers.Contains(column) && IncludesZero(condition));
-        return matchesNull ? $"({expression} OR {field} IS NULL)" : expression;
+        if (matchesNull)
+        {
+            expression = $"({expression} OR {field} IS NULL)";
+        }
+        return joined ? $"({LinkTitles!.FieldVisible(column)} AND {expression})" : expression;
     }
 
     private string SortExpression(PleasanterSort sort)
@@ -270,7 +292,8 @@ internal sealed class ViewQuery
         {
             return """COALESCE(view_item."Title", '')""";
         }
-        var field = $"r.\"{sort.Column}\"";
+        var joined = joinedFields.ContainsKey(sort.Column);
+        var field = joined ? LinkTitles!.ProjectedValue(sort.Column) : $"r.\"{sort.Column}\"";
         return kinds.GetValueOrDefault(sort.Column) switch
         {
             "Text" or "Class" or "Description" => $"COALESCE({field}, '')",
