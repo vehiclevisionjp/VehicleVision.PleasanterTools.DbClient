@@ -62,6 +62,18 @@ public sealed class PleasanterDbClient(
 
     private readonly ReadQuery query = new(dbms, schema, readDatabaseTimeZone: databaseTimeZone is null);
     private readonly ConcurrentDictionary<PleasanterTable, Dictionary<string, string>> columnTypes = new();
+    private int relativeDateMinimumTimeMilliseconds = 3;
+
+    /// <summary>保存済みビューの相対日付に適用する Pleasanter の Rds.MinimumTime。既定値は 3 ミリ秒。</summary>
+    public int RelativeDateMinimumTimeMilliseconds
+    {
+        get => relativeDateMinimumTimeMilliseconds;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            relativeDateMinimumTimeMilliseconds = value;
+        }
+    }
 
     /// <summary>閲覧可能なレコードの次のページを取得する。</summary>
     public Task<PleasanterPage> ReadPageAsync(
@@ -202,7 +214,8 @@ public sealed class PleasanterDbClient(
             var userZone = context.GetString(5);
             if (savedViewId is int viewId)
             {
-                savedView = SavedView.Load(settings, table, viewId, user.UserId, department, groups, userZone);
+                savedView = SavedView.Load(settings, table, viewId, user.UserId, department, groups, userZone,
+                    DateTimeOffset.UtcNow, RelativeDateMinimumTimeMilliseconds);
                 if (savedView is null)
                 {
                     return NotFound;
