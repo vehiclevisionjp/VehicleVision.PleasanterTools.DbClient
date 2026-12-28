@@ -39,10 +39,13 @@ internal sealed partial class ExtendedColumn
         _ => false
     };
 
-    public static HashSet<string> ReadEnabledNames(string siteSettings)
+    internal sealed record SiteColumns(HashSet<string> Enabled, Dictionary<string, NumericColumnSettings> NumericSettings);
+
+    public static SiteColumns ReadSettings(string siteSettings)
     {
         using var json = JsonDocument.Parse(siteSettings);
         var enabled = new HashSet<string>(StringComparer.Ordinal);
+        var numericSettings = new Dictionary<string, NumericColumnSettings>(StringComparer.Ordinal);
         foreach (var property in json.RootElement.EnumerateObject())
         {
             if (property.Name.Equals("EditorColumnHash", StringComparison.OrdinalIgnoreCase)
@@ -58,9 +61,28 @@ internal sealed partial class ExtendedColumn
             {
                 AddNames(property.Value, enabled);
             }
+            else if (property.Name.Equals("Columns", StringComparison.OrdinalIgnoreCase)
+                && property.Value.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var definition in property.Value.EnumerateArray())
+                {
+                    if (definition.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    var name = definition.EnumerateObject()
+                        .FirstOrDefault(field => field.Name.Equals("ColumnName", StringComparison.OrdinalIgnoreCase)).Value;
+                    if (name.ValueKind == JsonValueKind.String && name.GetString() is { } column
+                        && ColumnName().Match(column).Groups[1].Value == "Num" && !numericSettings.ContainsKey(column))
+                    {
+                        numericSettings.Add(column, NumericColumnSettings.Read(definition));
+                    }
+                }
+            }
         }
 
-        return enabled;
+        return new(enabled, numericSettings);
     }
 
     private static void AddNames(JsonElement element, HashSet<string> enabled)
@@ -80,23 +102,23 @@ internal sealed partial class ExtendedColumn
     }
 
     public static IReadOnlyDictionary<string, object?> ReadFields(
-        DbDataReader reader, IReadOnlyList<ExtendedColumn> fields, HashSet<string> enabled, RecordTimeConverter times,
+        DbDataReader reader, IReadOnlyList<ExtendedColumn> fields, SiteColumns settings, RecordTimeConverter times,
         ColumnReadAccess access, RecordUser recordUsers, int firstOrdinal)
     {
         var values = new Dictionary<string, object?>(StringComparer.Ordinal);
         for (var index = 0; index < fields.Count; index++)
         {
             var field = fields[index];
-            if (enabled.Contains(field.Name) && access.Allows(field.Name, recordUsers))
+            if (settings.Enabled.Contains(field.Name) && access.Allows(field.Name, recordUsers))
             {
-                values.Add(field.Name, field.GetValue(reader, index + firstOrdinal, times));
+                values.Add(field.Name, field.GetValue(reader, index + firstOrdinal, times, settings));
             }
         }
 
         return new ReadOnlyDictionary<string, object?>(values);
     }
 
-    private object? GetValue(DbDataReader reader, int ordinal, RecordTimeConverter times)
+    private object? GetValue(DbDataReader reader, int ordinal, RecordTimeConverter times, SiteColumns settings)
     {
         if (reader.IsDBNull(ordinal))
         {
@@ -106,7 +128,7 @@ internal sealed partial class ExtendedColumn
         return kind switch
         {
             "Date" => times.Convert(reader.GetDateTime(ordinal)),
-            "Num" => reader.GetDecimal(ordinal),
+            "Num" => settings.NumericSettings.GetValueOrDefault(Name).Round(reader.GetDecimal(ordinal)),
             "Check" => Convert.ToBoolean(reader.GetValue(ordinal)),
             _ => reader.GetString(ordinal)
         };
