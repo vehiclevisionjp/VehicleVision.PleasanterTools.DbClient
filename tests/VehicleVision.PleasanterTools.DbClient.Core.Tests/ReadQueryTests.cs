@@ -21,4 +21,17 @@ public sealed class ReadQueryTests
     {
         Assert.Throws<ArgumentException>(() => new ReadQuery(PleasanterDbms.PostgreSql, schema, true));
     }
+
+    [Theory]
+    [InlineData(PleasanterTable.Issues)]
+    [InlineData(PleasanterTable.Results)]
+    public void SqlServerの検索バッチは接続の引用符設定を使う(PleasanterTable table)
+    {
+        var query = new ReadQuery(PleasanterDbms.SqlServer, null, readDatabaseTimeZone: true);
+        var sql = query.For(table, [ExtendedColumn.Parse("NumA")]);
+
+        Assert.DoesNotContain("SET QUOTED_IDENTIFIER", sql, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("is_read_committed_snapshot_on = 1", sql);
+        Assert.Contains("SET TRANSACTION ISOLATION LEVEL READ COMMITTED", sql);
+    }
 }
