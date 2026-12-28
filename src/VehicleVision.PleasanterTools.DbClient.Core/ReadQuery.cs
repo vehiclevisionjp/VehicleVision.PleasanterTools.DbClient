@@ -2,10 +2,10 @@ namespace VehicleVision.PleasanterTools.DbClient;
 
 internal sealed class ReadQuery
 {
-    private readonly string issues;
-    private readonly string results;
-    private readonly string issueById;
-    private readonly string resultById;
+    private readonly Template issues;
+    private readonly Template results;
+    private readonly Template issueById;
+    private readonly Template resultById;
     private readonly bool mysql;
 
     public string? Schema { get; }
@@ -35,27 +35,57 @@ internal sealed class ReadQuery
     }
 
     public string For(PleasanterTable table, IReadOnlyList<ExtendedColumn>? fields = null)
-        => For(table, fields, individual: false);
+        => Render(Select(table), fields);
 
     public string ForRecord(PleasanterTable table, IReadOnlyList<ExtendedColumn> fields)
-        => For(table, fields, individual: true);
+        => Render(Select(table, individual: true), fields);
 
-    private string For(PleasanterTable table, IReadOnlyList<ExtendedColumn>? fields, bool individual)
+    public string ForView(PleasanterTable table, IReadOnlyList<ExtendedColumn> fields, ViewQuery view)
     {
-        var template = table switch
-        {
-            PleasanterTable.Issues => individual ? issueById : issues,
-            PleasanterTable.Results => individual ? resultById : results,
-            _ => throw new ArgumentOutOfRangeException(nameof(table))
-        };
+        var template = Select(table);
+        return Render(template, fields, view);
+    }
+
+    public string ForViewContext(PleasanterTable table)
+    {
+        var template = Select(table);
+        return Quote(template.Authorization + template.ViewContext + """ SELECT * FROM view_context;""");
+    }
+
+    private Template Select(PleasanterTable table, bool individual = false) => table switch
+    {
+        PleasanterTable.Issues => individual ? issueById : issues,
+        PleasanterTable.Results => individual ? resultById : results,
+        _ => throw new ArgumentOutOfRangeException(nameof(table))
+    };
+
+    private string Render(Template template, IReadOnlyList<ExtendedColumn>? fields, ViewQuery? view = null)
+    {
         var projection = fields is { Count: > 0 }
             ? ", " + string.Join(", ", fields.Select(field => $"r.\"{field.Name}\""))
             : "";
-        var sql = template.Replace("/*FIELDS*/", projection, StringComparison.Ordinal);
-        return mysql ? sql.Replace('"', '`') : sql;
+        var sql = template.Authorization;
+        if (view is not null)
+        {
+            sql += template.ViewContext + template.ViewGuard;
+        }
+        sql += template.Page
+            .Replace("/*FIELDS*/", projection + view?.SortProjection, StringComparison.Ordinal)
+            .Replace("/*ITEMS_JOIN*/", view?.SortsByTitle == true ? template.ItemsJoin : "", StringComparison.Ordinal)
+            .Replace("/*VIEW_WHERE*/", view is null ? "" : "AND EXISTS (SELECT 1 FROM view_current)" + view.FilterSql, StringComparison.Ordinal)
+            .Replace("/*INNER_ORDER*/", view?.OrderBy ?? template.DefaultOrder, StringComparison.Ordinal)
+            .Replace("/*OUTER_ORDER*/", view?.OrderBy ?? """page."RecordId" """, StringComparison.Ordinal)
+            .Replace("/*VIEW_STATUS*/", view is null ? "" : "CASE WHEN EXISTS (SELECT 1 FROM view_current) THEN 1 ELSE 0 END,",
+                StringComparison.Ordinal);
+        return Quote(sql);
     }
 
-    private static string Build(
+    private string Quote(string sql) => mysql ? sql.Replace('"', '`') : sql;
+
+    private sealed record Template(
+        string Authorization, string Page, string ViewContext, string ViewGuard, string ItemsJoin, string DefaultOrder);
+
+    private static Template Build(
         PleasanterDbms dbms, string? schema, string table, string id, bool readDatabaseTimeZone, bool individual)
     {
         var pg = dbms == PleasanterDbms.PostgreSql;
@@ -140,11 +170,11 @@ internal sealed class ReadQuery
             ))
             """ : $"""r."{id}" > @after AND {siteRead}""";
         var paging = individual ? "" : $"""
-            ORDER BY r."{id}"
+            ORDER BY /*INNER_ORDER*/
             {(sqlServer ? "OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY" : "LIMIT @take OFFSET @offset")}
             """;
 
-        return $"""
+        var authorization = $"""
             {prefix}
             WITH principal AS (
                 SELECT u."UserId", d."DeptId", u."TimeZone"
@@ -173,7 +203,10 @@ internal sealed class ReadQuery
                 FROM target t CROSS JOIN principal p
                 JOIN {qualifier}"Permissions" a ON a."ReferenceId" = t."PermissionSiteId"
                 WHERE {MatchesPrincipal()}
-            ), page AS (
+            )
+            """;
+        var page = $"""
+            , page AS (
                 SELECT r."{id}" AS "RecordId", r."Title", r."CreatedTime", r."UpdatedTime",
                     p."TimeZone", {zone} AS "DatabaseTimeZone", t."SiteSettings", p."DeptId",
                     (SELECT {groups} FROM membership m) AS "Membership",
@@ -186,14 +219,56 @@ internal sealed class ReadQuery
                 CROSS JOIN principal p
                 CROSS JOIN site_access sa
                 JOIN {qualifier}"{table}" r ON r."SiteId" = t."SiteId"
-                WHERE {scope}
+                /*ITEMS_JOIN*/
+                WHERE {scope} /*VIEW_WHERE*/
                 {paging}
             )
-            SELECT page.*, CASE WHEN {siteRead} THEN 1 ELSE 0 END AS "SiteReadable"
+            SELECT page.*, /*VIEW_STATUS*/ CASE WHEN {siteRead} THEN 1 ELSE 0 END AS "SiteReadable"
             FROM site_access sa
             LEFT JOIN page ON 1 = 1
-            ORDER BY page."RecordId";
+            ORDER BY /*OUTER_ORDER*/;
             """;
+        var contextGroups = sqlServer
+            ? """CONCAT('[', STRING_AGG(CONVERT(varchar(max), m."GroupId"), ',') WITHIN GROUP (ORDER BY m."GroupId"), ']')"""
+            : groups;
+        var viewContext = $"""
+            , view_context AS (
+                SELECT t."SiteSettings", p."DeptId", (SELECT {contextGroups} FROM membership m) AS "Membership",
+                    sa."PermissionMask" & {permissionLimit} AS "PermissionMask", {zone} AS "DatabaseTimeZone"
+                FROM target t CROSS JOIN principal p CROSS JOIN site_access sa
+                WHERE {siteRead}
+            )
+            """;
+        var sameSettings = dbms switch
+        {
+            PleasanterDbms.PostgreSql => """c."SiteSettings" COLLATE "C" = @viewSettings""",
+            PleasanterDbms.SqlServer => """
+                CONVERT(varbinary(max), CONVERT(nvarchar(max), c."SiteSettings")) = CONVERT(varbinary(max), @viewSettings)
+                AND DATALENGTH(CONVERT(nvarchar(max), c."SiteSettings")) = DATALENGTH(@viewSettings)
+                """,
+            _ => """CAST(c."SiteSettings" AS BINARY) = CAST(@viewSettings AS BINARY)"""
+        };
+        var sameGroups = dbms switch
+        {
+            PleasanterDbms.PostgreSql => """
+                CAST(c."Membership" AS jsonb) @> CAST(@viewGroups AS jsonb)
+                AND CAST(@viewGroups AS jsonb) @> CAST(c."Membership" AS jsonb)
+                """,
+            PleasanterDbms.SqlServer => """c."Membership" = @viewGroups""",
+            _ => """JSON_CONTAINS(c."Membership", @viewGroups) AND JSON_CONTAINS(@viewGroups, c."Membership")"""
+        };
+        var viewGuard = $"""
+            , view_current AS (
+                SELECT 1 AS "Current"
+                FROM view_context c
+                WHERE {sameSettings} AND {sameGroups}
+                    AND COALESCE(c."DeptId", 0) = @viewDept AND c."PermissionMask" = @viewMask
+            )
+            """;
+        var itemsJoin = $"""
+            JOIN {qualifier}"Items" view_item ON view_item."ReferenceId" = r."{id}"
+            """;
+        return new(authorization, page, viewContext, viewGuard, itemsJoin, $"r.\"{id}\"");
     }
 
     private static string MatchesPrincipal() => """
