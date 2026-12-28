@@ -155,7 +155,7 @@ public sealed class PleasanterDbClient(
         var records = new List<PleasanterRecord>(pageSize);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         RecordTimeConverter? timeConverter = null;
-        HashSet<string>? enabled = null;
+        ExtendedColumn.SiteColumns? siteColumns = null;
         ColumnReadAccess? access = null;
         var idColumn = table == PleasanterTable.Issues ? "IssueId" : "ResultId";
         var offsetPaging = offset.HasValue;
@@ -185,7 +185,7 @@ public sealed class PleasanterDbClient(
 
                 if (fields.Length > 0)
                 {
-                    enabled = ExtendedColumn.ReadEnabledNames(settings);
+                    siteColumns = ExtendedColumn.ReadSettings(settings);
                 }
             }
 
@@ -193,7 +193,7 @@ public sealed class PleasanterDbClient(
                 databaseTimeZone ?? RecordTimeConverter.ResolveDatabaseZone(reader.GetString(5)),
                 storedTimeZone,
                 timeZone == PleasanterTimeZone.User && !reader.IsDBNull(4) ? reader.GetString(4) : null);
-            records.Add(ProjectRecord(reader, idColumn, fields, enabled, timeConverter, access));
+            records.Add(ProjectRecord(reader, idColumn, fields, siteColumns, timeConverter, access));
         }
 
         return new(records.AsReadOnly(), null);
@@ -201,7 +201,7 @@ public sealed class PleasanterDbClient(
 
     internal static PleasanterRecord ProjectRecord(
         DbDataReader reader, string idColumn, IReadOnlyList<ExtendedColumn> fields,
-        HashSet<string>? enabled, RecordTimeConverter times, ColumnReadAccess access)
+        ExtendedColumn.SiteColumns? siteColumns, RecordTimeConverter times, ColumnReadAccess access)
     {
         var recordUsers = (RecordUser)Convert.ToInt32(reader.GetValue(10));
         var record = new PleasanterRecord(
@@ -209,9 +209,9 @@ public sealed class PleasanterDbClient(
             access.Allows("Title", recordUsers) && !reader.IsDBNull(1) ? reader.GetString(1) : null,
             access.Allows("CreatedTime", recordUsers) ? times.Convert(reader.GetDateTime(2)) : null,
             access.Allows("UpdatedTime", recordUsers) ? times.Convert(reader.GetDateTime(3)) : null);
-        return enabled is null ? record : record with
+        return siteColumns is null ? record : record with
         {
-            Fields = ExtendedColumn.ReadFields(reader, fields, enabled, times, access, recordUsers, firstOrdinal: 11)
+            Fields = ExtendedColumn.ReadFields(reader, fields, siteColumns, times, access, recordUsers, firstOrdinal: 11)
         };
     }
 

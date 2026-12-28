@@ -32,9 +32,9 @@ public sealed class ExtendedColumnTests
     [Fact]
     public void サイトで有効な項目だけを型付きで返す()
     {
-        var enabled = ExtendedColumn.ReadEnabledNames("""
+        var settings = ExtendedColumn.ReadSettings("""
             {"editorColumnHash":{"General":["ClassA","Num001"],"Tab001":["Date001"]},
-             "GridColumns":["Check001"],"Columns":[{"ColumnName":"Description001"}]}
+             "GridColumns":["Check001"],"Columns":[{"ColumnName":"Description001"},{"ColumnName":"Num001","DecimalPlaces":1}]}
             """);
         var fields = new[] { "ClassA", "Num001", "Date001", "Check001", "Description001" }
             .Select(ExtendedColumn.Parse).ToArray();
@@ -54,7 +54,7 @@ public sealed class ExtendedColumnTests
 
         using var reader = row.CreateDataReader();
         Assert.True(reader.Read());
-        var values = ExtendedColumn.ReadFields(reader, fields, enabled, new(TimeZoneInfo.Utc, null, "Asia/Tokyo"),
+        var values = ExtendedColumn.ReadFields(reader, fields, settings, new(TimeZoneInfo.Utc, null, "Asia/Tokyo"),
             new("{}", 7, 0, "[]", 0), RecordUser.None, firstOrdinal: 7);
 
         Assert.Equal(4, values.Count);

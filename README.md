@@ -9,7 +9,8 @@ using VehicleVision.PleasanterTools.DbClient;
 var client = new PleasanterDbClient(
     PleasanterDbms.PostgreSql,
     () => readOnlyDataSource.CreateConnection(),
-    [new PleasanterSite(tenantId, siteId, PleasanterTable.Results)]);
+    [new PleasanterSite(tenantId, siteId, PleasanterTable.Results)],
+    schema: "Implem.Pleasanter");
 
 // リクエスト処理では、接続先の SessionLink などが検証した本人の ID を使う。
 var page = await client.ReadPageAsync(
@@ -17,7 +18,7 @@ var page = await client.ReadPageAsync(
     siteId, afterId: 0, pageSize: 100, cancellationToken: cancellationToken);
 ```
 
-SQL Server では `PleasanterDbms.SqlServer` と、プールが有効な未接続の `SqlConnection` を返す関数を渡します。スキーマの既定値は PostgreSQL が `public`、SQL Server が `dbo` です。SQL Server では互換性レベル 130 以上と `READ_COMMITTED_SNAPSHOT` が必要です。
+標準の PostgreSQL 構成では `schema: "Implem.Pleasanter"` を指定します。ドットを含めて一つのスキーマ名として扱います。省略時の既定値は `public` です。SQL Server では `PleasanterDbms.SqlServer` と、プールが有効な未接続の `SqlConnection` を返す関数を渡します。スキーマの既定値は `dbo` です。SQL Server では互換性レベル 130 以上と `READ_COMMITTED_SNAPSHOT` が必要です。
 
 MySQL 8.0.21 以降では `PleasanterDbms.MySql` と、プールが有効な未接続の MySQL 接続を返す関数を渡します。スキーマを省略すると接続の既定データベースを使用します。権限とレコードを一貫したスナップショットで評価できるよう、InnoDB の通常の分離レベル（READ COMMITTED または REPEATABLE READ）で接続してください。
 
@@ -31,6 +32,8 @@ var page = await client.ReadPageAsync(
 ```
 
 分類・数値・日付・説明・チェックを列名で指定できます。標準の ID、タイトル、作成日時、更新日時に加えて、指定した値が各レコードの `Fields` に入ります。型は順に `string`、`decimal`、`DateTimeOffset`、`string`、`bool` です。サイトのエディタまたは一覧設定にない列はキー自体を省き、設定済みだが値が NULL の列には `null` を入れます。
+
+数値は標準 API の既定の応答形式に合わせて、列ごとの小数点以下桁数と端数処理を適用します。設定を省略した列は小数0桁で四捨五入します。 [Pleasanter の端数処理種類](https://pleasanter.org/ja/manual/managers-guide/manage-table/editor/editor-settings/advanced-settings/general/table-management-rounding-type/)
 
 `Issues` と `Results` の実在する列と型を `INFORMATION_SCHEMA.COLUMNS` から確認します。初回の追加項目取得時にテーブルごとのメタデータを読み、クライアントの寿命中は再利用します。DB の項目を追加・削除した後はクライアントを再作成してください。存在しない列または型が違う列を指定するとエラーになります。DB の読み取り用ロールには、使用する追加項目の SELECT 権限も必要です。
 
