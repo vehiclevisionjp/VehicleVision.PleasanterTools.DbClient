@@ -113,7 +113,11 @@ var page = await client.ReadSavedViewAsync(
 
 期間末は標準 API と同じように `Rds.MinimumTime` を差し引き、比較境界を秒単位に切り捨てます。Pleasanter 側の既定値 3 ミリ秒を変更している場合は、クライアント作成時に `RelativeDateMinimumTimeMilliseconds` に同じ値を設定してください。日付だけを入力する完了日時列では、標準 API と同じ翌日基準で保存時刻を照合します。
 
-自分・未完了などの簡易フィルタ、履歴、リンク項目、複数選択やセッションのフィルタを引き継ぐビューは標準 API を利用してください。 [Pleasanter の日付フィルタ](https://pleasanter.org/ja/manual/server-script-view-filters)
+自分・未完了などの簡易フィルタ、履歴、リンク以外の複数選択やセッションのフィルタを引き継ぐビューは標準 API を利用してください。 [Pleasanter の日付フィルタ](https://pleasanter.org/ja/manual/server-script-view-filters)
+
+#### リンク項目
+
+保存済みビューで他のテーブルを選択肢にした分類項目を表示・絞り込みできます。標準 API の `KeyValues` と `ApiColumnValueDisplayType = "Value"` に合わせ、単一選択は保存されたリンク先 ID の文字列、複数選択は ID の JSON 配列を格納した文字列を返します。条件はリンク元の保存値に適用するため、リンク先を閲覧できないユーザーにも、リンク元の項目を読める場合はその保存値が返ります。リンク先の表示名による並び替えや、リンク先テーブルの列が必要な場合は標準 API を利用してください。 [リンクの設定](https://www.pleasanter.org/ja/manual/table-management-choices-text-link)
 
 ビューに保存された検索キーワードは、テーブルの検索方式に従って既存の `Items` の検索データに適用します。全文検索を選んだテーブルでは PostgreSQL の `pg_trgm`、SQL Server の全文検索、MySQL の FULLTEXT インデックスが必要です。並び順や返却項目はビューに従います。
 

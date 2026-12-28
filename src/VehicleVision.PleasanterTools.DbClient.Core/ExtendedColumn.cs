@@ -15,11 +15,13 @@ internal sealed partial class ExtendedColumn
     };
 
     private readonly string kind;
+    private readonly bool link;
 
-    private ExtendedColumn(string name, string kind)
+    private ExtendedColumn(string name, string kind, bool link = false)
     {
         Name = name;
         this.kind = kind;
+        this.link = link;
     }
 
     public string Name { get; }
@@ -38,7 +40,7 @@ internal sealed partial class ExtendedColumn
 
     internal static ExtendedColumn FromAttachment(string name) => new(name, "Attachments");
 
-    internal static ExtendedColumn ParseGridColumn(PleasanterTable table, string name)
+    internal static ExtendedColumn ParseGridColumn(PleasanterTable table, string name, bool link = false)
     {
         if (IsAttachment(name))
         {
@@ -48,7 +50,8 @@ internal sealed partial class ExtendedColumn
         {
             return new(name, "Num");
         }
-        return ViewQuery.StandardKind(table, name) is { } kind ? new(name, kind) : Parse(name);
+        var column = ViewQuery.StandardKind(table, name) is { } kind ? new(name, kind) : Parse(name);
+        return link && column.Kind == "Class" ? new(name, "Class", link: true) : column;
     }
 
     internal string SqlProjection => Name == "RemainingWorkValue"
@@ -162,7 +165,7 @@ internal sealed partial class ExtendedColumn
     {
         if (reader.IsDBNull(ordinal))
         {
-            return null;
+            return link ? "" : null;
         }
 
         return kind switch
