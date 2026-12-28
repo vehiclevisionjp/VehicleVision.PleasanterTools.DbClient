@@ -117,7 +117,17 @@ var page = await client.ReadSavedViewAsync(
 
 ビューに保存された検索キーワードは、テーブルの検索方式に従って既存の `Items` の検索データに適用します。全文検索を選んだテーブルでは PostgreSQL の `pg_trgm`、SQL Server の全文検索、MySQL の FULLTEXT インデックスが必要です。並び順や返却項目はビューに従います。
 
-検索対象は Pleasanter が作成したレコードの検索データです。項目の読取り権限や検索対象の設定を変更したら、Pleasanter で検索インデックスを再構築してください。DB の読み取り用ロールには `Items.ReferenceId` と、検索方式に応じて `Items.FullText` または `Items.Title` の参照権限が必要です。添付文書の内容を含む検索や横断検索は標準 API または Pleasanter の画面を利用してください。 [検索方式](https://www.pleasanter.org/ja/manual/managers-guide/manage-table/search/table-management-search-type/) · [検索データの設定](https://www.pleasanter.org/ja/manual/managers-guide/manage-table/search/fulltext-settings/)
+レコード検索には Pleasanter が作成した検索データを使います。項目の読取り権限や検索対象の設定を変更したら、Pleasanter で検索インデックスを再構築してください。DB の読み取り用ロールには `Items.ReferenceId` と、検索方式に応じて `Items.FullText` または `Items.Title` の参照権限が必要です。横断検索には Pleasanter の画面を利用してください。 [検索方式](https://www.pleasanter.org/ja/manual/managers-guide/manage-table/search/table-management-search-type/) · [検索データの設定](https://www.pleasanter.org/ja/manual/managers-guide/manage-table/search/fulltext-settings/)
+
+#### 添付ファイルの本文検索
+
+Pleasanter の `Search.json` で `SearchDocuments` を有効にしている場合は、DbClient の初期化時に `SearchDocuments = true` を指定します。対象は、検索方式を「フルテキスト」に設定したサイトの、閲覧可能な添付ファイル項目に保存されている DB 内のファイルです。同じレコードに複数の一致ファイルがあっても、一覧ではレコードを一度だけ返します。
+
+ビューの表示項目に添付ファイル列がある場合は、閲覧できる項目のファイル名などのメタデータを JSON 文字列で返します。添付項目を閲覧できないユーザーの検索では、その添付ファイルの本文だけに含まれる語は一致条件から外れます。
+
+SQL Server では `Binaries.Bin` の全文検索インデックスとファイル形式に対応するフィルターを使います。PostgreSQL では標準 API の実装と同じく、DB 内のバイナリのエスケープ文字列表現を `pg_trgm` で検索します。MySQL の標準 API と DbClient では、レコードの検索データが対象になります。 [Search.json](https://www.pleasanter.org/ja/manual/setup/parameters/search-json/)
+
+読み取り用 DB ロールには、検索対象の添付ファイル列と `Binaries` の `ReferenceId`、`TenantId`、`BinaryType`、`Guid`、`Bin` の SELECT 権限が必要です。SQL Server では全文検索インデックスのキーである `Binaries.BinaryId` にも SELECT 権限が必要です。
 
 ## 個別取得
 
