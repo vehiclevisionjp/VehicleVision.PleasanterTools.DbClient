@@ -54,7 +54,8 @@ public sealed class ExtendedColumnTests
 
         using var reader = row.CreateDataReader();
         Assert.True(reader.Read());
-        var values = ExtendedColumn.ReadFields(reader, fields, enabled, new(TimeZoneInfo.Utc, null, "Asia/Tokyo"));
+        var values = ExtendedColumn.ReadFields(reader, fields, enabled, new(TimeZoneInfo.Utc, null, "Asia/Tokyo"),
+            new("{}", 7, 0, "[]", 0), RecordUser.None, firstOrdinal: 7);
 
         Assert.Equal(4, values.Count);
         Assert.Null(values["ClassA"]);
