@@ -109,6 +109,54 @@ public sealed class SavedViewTests
     }
 
     [Theory]
+    [InlineData(PleasanterDbms.PostgreSql, """encode(view_file."Bin", 'escape') %> @savedSearch0""")]
+    [InlineData(PleasanterDbms.SqlServer, """CONTAINS(view_file."Bin", @savedSearch0)""")]
+    public void 添付本文はレコードと閲覧可能な添付項目に紐づくファイルから検索する(PleasanterDbms dbms, string expression)
+    {
+        const string settings = """
+            {"SearchType":10,"GridColumns":["ResultId"],"EditorColumns":["AttachmentsA","AttachmentsB","AttachmentsC"],
+                "Views":[{"Id":7,"Search":"delivery"}],
+                "ReadColumnAccessControls":[{"ColumnName":"AttachmentsB","Users":[201]},
+                {"ColumnName":"AttachmentsC","RecordUsers":["Owner"]}]}
+            """;
+        var saved = Assert.IsType<SavedView>(SavedView.Load(settings, PleasanterTable.Results, 7, 202, 0, "[]", "UTC"));
+        var view = new ViewQuery(dbms, PleasanterTable.Results, saved.Query);
+        var access = new ColumnReadAccess(settings, 202, 0, "[]", 1);
+        view.Authorize(settings, access, saved.Grid, searchDocuments: true);
+        var sql = new ReadQuery(dbms, "Custom.Schema", readDatabaseTimeZone: true)
+            .ForView(PleasanterTable.Results, saved.Fields, view);
+
+        Assert.Contains("""FROM "Custom.Schema"."Binaries" view_file""", sql);
+        Assert.Contains("""view_file."ReferenceId" = view_item."ReferenceId" """.TrimEnd(), sql);
+        Assert.Contains("""view_file."TenantId" = @tenant""", sql);
+        Assert.Contains("""r."AttachmentsA" """.TrimEnd(), sql);
+        Assert.Contains("""r."AttachmentsC" """.TrimEnd(), sql);
+        Assert.Contains("""r."Owner" = @user""", sql);
+        Assert.DoesNotContain("AttachmentsB", sql);
+        Assert.Contains(expression, sql);
+        Assert.DoesNotContain("/*ATTACHMENT_TABLE*/", sql);
+    }
+
+    [Theory]
+    [InlineData(PleasanterDbms.PostgreSql, false, 10)]
+    [InlineData(PleasanterDbms.PostgreSql, true, 15)]
+    [InlineData(PleasanterDbms.MySql, true, 10)]
+    public void 対応する全文検索だけが添付本文を参照する(PleasanterDbms dbms, bool searchDocuments, int searchType)
+    {
+        var settings = $$"""
+            {"SearchType":{{searchType}},"GridColumns":["ResultId"],"EditorColumns":["AttachmentsA"],
+                "Views":[{"Id":7,"Search":"delivery"}]}
+            """;
+        var saved = Assert.IsType<SavedView>(SavedView.Load(settings, PleasanterTable.Results, 7, 202, 0, "[]", "UTC"));
+        var view = new ViewQuery(dbms, PleasanterTable.Results, saved.Query);
+        view.Authorize(settings, new(settings, 202, 0, "[]", 1), saved.Grid, searchDocuments);
+
+        Assert.Empty(view.AttachmentColumns);
+        Assert.DoesNotContain("Binaries", new ReadQuery(dbms, null, readDatabaseTimeZone: true)
+            .ForView(PleasanterTable.Results, saved.Fields, view));
+    }
+
+    [Theory]
     [InlineData("Today", "Asia/Tokyo", "2026-12-31T15:00:00Z", "2027-01-01T14:59:59Z")]
     [InlineData("Today", "America/Los_Angeles", "2026-12-31T08:00:00Z", "2027-01-01T07:59:59Z")]
     [InlineData("ThisMonth", "America/Los_Angeles", "2026-12-01T08:00:00Z", "2027-01-01T07:59:59Z")]

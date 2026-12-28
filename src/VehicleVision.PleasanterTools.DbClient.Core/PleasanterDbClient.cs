@@ -64,6 +64,9 @@ public sealed class PleasanterDbClient(
     private readonly ConcurrentDictionary<PleasanterTable, Dictionary<string, string>> columnTypes = new();
     private int relativeDateMinimumTimeMilliseconds = 3;
 
+    /// <summary>保存済みビューの全文検索に添付本文を含める。Pleasanter の SearchDocuments と合わせる。</summary>
+    public bool SearchDocuments { get; init; }
+
     /// <summary>保存済みビューの相対日付に適用する Pleasanter の Rds.MinimumTime。既定値は 3 ミリ秒。</summary>
     public int RelativeDateMinimumTimeMilliseconds
     {
@@ -223,7 +226,7 @@ public sealed class PleasanterDbClient(
                 fields = savedView.Fields;
                 viewQuery = new(dbms, table, savedView.Query);
             }
-            viewQuery!.Authorize(settings, new(settings, user.UserId, department, groups, mask), savedView?.Grid);
+            viewQuery!.Authorize(settings, new(settings, user.UserId, department, groups, mask), savedView?.Grid, SearchDocuments);
             var storageZone = storedTimeZone ?? databaseTimeZone ?? RecordTimeConverter.ResolveDatabaseZone(context.GetString(4));
             command.CommandText = query.ForView(table, fields, viewQuery);
             AddParameter(command, "@viewSettings", DbType.String, settings);
@@ -241,7 +244,7 @@ public sealed class PleasanterDbClient(
             command.CommandText = recordId.HasValue ? query.ForRecord(table, fields) : query.For(table, fields);
         }
 
-        var referencedFields = viewQuery is null ? fields : fields.Concat(viewQuery.ExtendedColumns)
+        var referencedFields = viewQuery is null ? fields : fields.Concat(viewQuery.ExtendedColumns).Concat(viewQuery.AttachmentColumns)
             .SelectMany(field => field.StorageColumns()).DistinctBy(field => field.Name).ToArray();
         if (referencedFields.Length > 0)
         {
