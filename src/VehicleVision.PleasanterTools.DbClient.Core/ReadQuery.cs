@@ -73,6 +73,7 @@ internal sealed class ReadQuery
             .Replace("/*FIELDS*/", projection + view?.SortProjection, StringComparison.Ordinal)
             .Replace("/*ITEMS_JOIN*/", view?.RequiresItems == true ? template.ItemsJoin : "", StringComparison.Ordinal)
             .Replace("/*VIEW_WHERE*/", view is null ? "" : "AND EXISTS (SELECT 1 FROM view_current)" + view.FilterSql, StringComparison.Ordinal)
+            .Replace("/*ATTACHMENT_TABLE*/", template.AttachmentTable, StringComparison.Ordinal)
             .Replace("/*INNER_ORDER*/", view?.OrderBy ?? template.DefaultOrder, StringComparison.Ordinal)
             .Replace("/*OUTER_ORDER*/", view?.OrderBy ?? """page."RecordId" """, StringComparison.Ordinal)
             .Replace("/*VIEW_STATUS*/", view is null ? "" : "CASE WHEN EXISTS (SELECT 1 FROM view_current) THEN 1 ELSE 0 END,",
@@ -83,7 +84,7 @@ internal sealed class ReadQuery
     private string Quote(string sql) => mysql ? sql.Replace('"', '`') : sql;
 
     private sealed record Template(
-        string Authorization, string Page, string ViewContext, string ViewGuard, string ItemsJoin, string DefaultOrder);
+        string Authorization, string Page, string ViewContext, string ViewGuard, string ItemsJoin, string AttachmentTable, string DefaultOrder);
 
     private static Template Build(
         PleasanterDbms dbms, string? schema, string table, string id, bool readDatabaseTimeZone, bool individual)
@@ -270,7 +271,7 @@ internal sealed class ReadQuery
         var itemsJoin = $"""
             JOIN {qualifier}"Items" view_item ON view_item."ReferenceId" = r."{id}"
             """;
-        return new(authorization, page, viewContext, viewGuard, itemsJoin, $"r.\"{id}\"");
+        return new(authorization, page, viewContext, viewGuard, itemsJoin, $"{qualifier}\"Binaries\"", $"r.\"{id}\"");
     }
 
     private static string MatchesPrincipal() => """

@@ -32,9 +32,11 @@ internal sealed class ViewQuery
     private readonly HashSet<string> nullableNumbers = new(StringComparer.Ordinal);
     private readonly string id;
     private readonly SavedSearch? search;
-    private readonly SavedSearch.SearchPlan? searchPlan;
+    private SavedSearch.SearchPlan? searchPlan;
+    private AttachmentSearch? attachmentSearch;
 
     public IReadOnlyList<ExtendedColumn> ExtendedColumns { get; }
+    public IReadOnlyList<ExtendedColumn> AttachmentColumns => attachmentSearch?.Columns ?? [];
     public bool RequiresItems => searchPlan is { Values.Length: > 0 } || sorts.Any(sort => sort.Column == "Title");
 
     public ViewQuery(PleasanterDbms dbms, PleasanterTable table, PleasanterView view)
@@ -99,9 +101,17 @@ internal sealed class ViewQuery
         _ => null
     };
 
-    public void Authorize(string settings, ColumnReadAccess access, IReadOnlySet<string>? savedGrid = null)
+    public void Authorize(string settings, ColumnReadAccess access, IReadOnlySet<string>? savedGrid = null, bool searchDocuments = false)
     {
         var siteColumns = ExtendedColumn.ReadSettings(settings);
+        if (searchDocuments && search is { Mode: SavedSearchMode.FullText } && searchPlan is { Values.Length: > 0 })
+        {
+            attachmentSearch = AttachmentSearch.Create(dbms, siteColumns.Enabled, access);
+            if (attachmentSearch is not null)
+            {
+                searchPlan = search.Compile(dbms, attachmentSearch);
+            }
+        }
         if (kinds.Keys.Any(name => !access.Allows(name, RecordUser.None))
             || (sorts.TakeWhile(sort => sort.Column != id).Any(sort => sort.Column == "UpdatedTime")
                 && !access.Allows("UpdatedTime", RecordUser.None))
