@@ -1,6 +1,6 @@
 # PleasanterTools DB Client
 
-Pleasanter の期限付きテーブル（`Issues`）と記録テーブル（`Results`）から、ログイン済み利用者に読取り権限があるレコードの ID、タイトル、作成日時、更新日時を取得する .NET 10 ライブラリです。PostgreSQL と SQL Server に対応します。
+Pleasanter の期限付きテーブル（`Issues`）と記録テーブル（`Results`）から、ログイン済み利用者に読取り権限があるレコードを取得する .NET 10 ライブラリです。PostgreSQL、SQL Server、MySQL に対応します。
 
 ```csharp
 using VehicleVision.PleasanterTools.DbClient;
@@ -19,11 +19,28 @@ var page = await client.ReadPageAsync(
 
 SQL Server では `PleasanterDbms.SqlServer` と、プールが有効な未接続の `SqlConnection` を返す関数を渡します。スキーマの既定値は PostgreSQL が `public`、SQL Server が `dbo` です。SQL Server では互換性レベル 130 以上と `READ_COMMITTED_SNAPSHOT` が必要です。
 
+MySQL 8.0.21 以降では `PleasanterDbms.MySql` と、プールが有効な未接続の MySQL 接続を返す関数を渡します。スキーマを省略すると接続の既定データベースを使用します。権限とレコードを一貫したスナップショットで評価できるよう、InnoDB の通常の分離レベル（READ COMMITTED または REPEATABLE READ）で接続してください。
+
+## 追加項目
+
+```csharp
+var page = await client.ReadPageAsync(
+    new PleasanterUser(verifiedTenantId, verifiedUserId),
+    siteId, columns: ["ClassA", "Num001", "Date001"],
+    cancellationToken: cancellationToken);
+```
+
+分類・数値・日付・説明・チェックを列名で指定できます。標準の ID、タイトル、作成日時、更新日時に加えて、指定した値が各レコードの `Fields` に入ります。型は順に `string`、`decimal`、`DateTimeOffset`、`string`、`bool` です。サイトのエディタまたは一覧設定にない列はキー自体を省き、設定済みだが値が NULL の列には `null` を入れます。
+
+`Issues` と `Results` の実在する列と型を `INFORMATION_SCHEMA.COLUMNS` から確認します。初回の追加項目取得時にテーブルごとのメタデータを読み、クライアントの寿命中は再利用します。DB の項目を追加・削除した後はクライアントを再作成してください。存在しない列または型が違う列を指定するとエラーになります。DB の読み取り用ロールには、使用する追加項目の SELECT 権限も必要です。
+
 ## 日時のタイムゾーン
 
 `CreatedTime` と `UpdatedTime` は UTC オフセット付きの `DateTimeOffset` です。`ReadPageAsync` の既定値 `PleasanterTimeZone.User` では `Users.TimeZone` を使い、未設定の利用者には DB のゾーンを使います。DB のゾーンで返すには `timeZone: PleasanterTimeZone.Database` を指定します。
 
 PostgreSQL は接続セッションの `TimeZone`、SQL Server 2022 以降は `CURRENT_TIMEZONE_ID()` から取得します。旧バージョンの SQL Server では、クライアント作成時に `databaseTimeZone` を指定してください。保存された日時にオフセットがないため、通常は DB のゾーンを変換元に使います。過去の移行や書き込み側の設定により別のゾーンで保存されている場合は `storedTimeZone` を指定してください。
+
+MySQL は接続セッションの `time_zone` を使います。名前付きゾーンと `+09:00` のような固定オフセットに対応します。セッションが `SYSTEM` でサーバーが UTC または GMT 以外の場合は、`databaseTimeZone` を明示してください。
 
 日付ごとの夏時間を反映します。保存元で秋の時計の巻き戻しにより時刻が重複する場合は標準時として解釈し、春の繰り上げで欠けた時刻や解決できないゾーン ID はエラーになります。
 
@@ -39,3 +56,5 @@ PostgreSQL は接続セッションの `TimeZone`、SQL Server 2022 以降は `C
 権限の確認とデータ取得を単一の SELECT で行います。次ページには `NextAfterId` を `afterId` として渡してください。権限はページごとに評価します。件数の事前集計を省き、設定したページサイズより 1 件だけ多く取得して次ページの有無を判定します。本番データでの応答時間は、DB との通信距離、対象レコード数、実行計画に依存します。
 
 参照（2026-12-28） [Pleasanter のアクセス制御](https://pleasanter.org/ja/manual/users-guide/access-control/access-controls/) · [SQL Server のスナップショット設定](https://learn.microsoft.com/en-us/sql/t-sql/statements/alter-database-transact-sql-set-options) · [SQL Server の CURRENT_TIMEZONE_ID](https://learn.microsoft.com/en-us/sql/t-sql/functions/current-timezone-id-transact-sql) · [PostgreSQL のタイムゾーン設定](https://www.postgresql.org/docs/current/runtime-config-client.html)
+
+参照（2026-12-28） [Pleasanter の項目拡張](https://pleasanter.org/ja/manual/products-info/enterprise-edition/columns-expansion/) · [PostgreSQL の COLUMNS](https://www.postgresql.org/docs/current/infoschema-columns.html) · [SQL Server の COLUMNS](https://learn.microsoft.com/en-us/sql/relational-databases/system-information-schema-views/columns-transact-sql) · [MySQL の COLUMNS](https://dev.mysql.com/doc/refman/8.0/en/information-schema-columns-table.html) · [MySQL の JSON_TABLE](https://dev.mysql.com/doc/refman/8.0/en/json-table-functions.html)
