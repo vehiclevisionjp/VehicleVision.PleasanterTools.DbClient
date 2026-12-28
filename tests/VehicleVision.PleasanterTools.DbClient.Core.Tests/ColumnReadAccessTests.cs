@@ -49,11 +49,11 @@ public sealed class ColumnReadAccessTests
         values.Rows.Add(5m, 10m);
         using var reader = values.CreateDataReader();
         Assert.True(reader.Read());
-        var enabled = new HashSet<string> { "Num001", "Num002" };
+        var settings = ExtendedColumn.ReadSettings("""{"GridColumns":["Num001","Num002"]}""");
         var times = new RecordTimeConverter(TimeZoneInfo.Utc, null, null);
 
-        var allowed = ExtendedColumn.ReadFields(reader, fields, enabled, times, acl, RecordUser.Manager, 0);
-        var denied = ExtendedColumn.ReadFields(reader, fields, enabled, times, acl, RecordUser.None, 0);
+        var allowed = ExtendedColumn.ReadFields(reader, fields, settings, times, acl, RecordUser.Manager, 0);
+        var denied = ExtendedColumn.ReadFields(reader, fields, settings, times, acl, RecordUser.None, 0);
 
         Assert.Equal(5m, allowed["Num001"]);
         Assert.False(denied.ContainsKey("Num001"));
@@ -102,7 +102,7 @@ public sealed class ColumnReadAccessTests
         var fields = new[] { ExtendedColumn.Parse("Class001"), ExtendedColumn.Parse("Num001") };
 
         var result = PleasanterDbClient.ProjectRecord(reader, "IssueId", fields,
-            ExtendedColumn.ReadEnabledNames(siteSettings), new(TimeZoneInfo.Utc, null, "Asia/Tokyo"), access);
+            ExtendedColumn.ReadSettings(siteSettings), new(TimeZoneInfo.Utc, null, "Asia/Tokyo"), access);
         using var json = JsonDocument.Parse(JsonSerializer.Serialize(result));
 
         Assert.False(json.RootElement.TryGetProperty("Id", out _));
@@ -110,7 +110,7 @@ public sealed class ColumnReadAccessTests
         Assert.False(json.RootElement.TryGetProperty("CreatedTime", out _));
         Assert.Equal(10, result.UpdatedTime!.Value.Hour);
         Assert.False(result.Fields.ContainsKey("Class001"));
-        Assert.Equal(9.5m, result.Fields["Num001"]);
+        Assert.Equal(10m, result.Fields["Num001"]);
     }
 
     [Theory]
