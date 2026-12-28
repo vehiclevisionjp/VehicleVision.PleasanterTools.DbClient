@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.Data;
 using System.Data.Common;
+using System.Text.Json.Serialization;
 
 namespace VehicleVision.PleasanterTools.DbClient;
 
@@ -17,7 +18,11 @@ public readonly record struct PleasanterUser(int TenantId, int UserId);
 /// <summary>サーバー側の設定で DB 直結を許可したサイト。</summary>
 public readonly record struct PleasanterSite(int TenantId, long SiteId, PleasanterTable Table);
 
-public sealed record PleasanterRecord(long Id, string? Title, DateTimeOffset CreatedTime, DateTimeOffset UpdatedTime)
+public sealed record PleasanterRecord(
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? Id,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Title,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? CreatedTime,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? UpdatedTime)
 {
     private static readonly IReadOnlyDictionary<string, object?> EmptyFields =
         new ReadOnlyDictionary<string, object?>(new Dictionary<string, object?>());
@@ -25,7 +30,10 @@ public sealed record PleasanterRecord(long Id, string? Title, DateTimeOffset Cre
     public IReadOnlyDictionary<string, object?> Fields { get; init; } = EmptyFields;
 }
 
-public sealed record PleasanterPage(IReadOnlyList<PleasanterRecord> Records, long? NextAfterId);
+public sealed record PleasanterPage(IReadOnlyList<PleasanterRecord> Records, long? NextAfterId)
+{
+    public long? NextOffset { get; init; }
+}
 
 /// <summary>Pleasanter の通常テーブルを読み取り専用で参照する。</summary>
 /// <param name="dbms">接続先の種類。</param>
@@ -62,14 +70,36 @@ public sealed class PleasanterDbClient(
         ReadPageAsync(user, siteId, [], afterId, pageSize, timeZone, cancellationToken);
 
     /// <summary>指定した追加項目と共に、閲覧可能なレコードの次のページを取得する。</summary>
-    public async Task<PleasanterPage> ReadPageAsync(
+    public Task<PleasanterPage> ReadPageAsync(
         PleasanterUser user,
         long siteId,
         IReadOnlyCollection<string> columns,
         long afterId = 0,
         int pageSize = 100,
         PleasanterTimeZone timeZone = PleasanterTimeZone.User,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        ReadAsync(user, siteId, columns, afterId, null, pageSize, timeZone, cancellationToken);
+
+    /// <summary>レコード ID に読取り制御がある場合も、ID を使用せずに続きのページを取得する。</summary>
+    public Task<PleasanterPage> ReadPageAtOffsetAsync(
+        PleasanterUser user,
+        long siteId,
+        long offset,
+        IReadOnlyCollection<string>? columns = null,
+        int pageSize = 100,
+        PleasanterTimeZone timeZone = PleasanterTimeZone.User,
+        CancellationToken cancellationToken = default) =>
+        ReadAsync(user, siteId, columns ?? [], 0, offset, pageSize, timeZone, cancellationToken);
+
+    private async Task<PleasanterPage> ReadAsync(
+        PleasanterUser user,
+        long siteId,
+        IReadOnlyCollection<string> columns,
+        long afterId,
+        long? offset,
+        int pageSize,
+        PleasanterTimeZone timeZone,
+        CancellationToken cancellationToken)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(user.TenantId);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(user.UserId);
@@ -77,6 +107,9 @@ public sealed class PleasanterDbClient(
         ArgumentOutOfRangeException.ThrowIfNegative(afterId);
         ArgumentOutOfRangeException.ThrowIfLessThan(pageSize, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(pageSize, 1000);
+        var rowsToSkip = offset.GetValueOrDefault();
+        ArgumentOutOfRangeException.ThrowIfNegative(rowsToSkip);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(rowsToSkip, long.MaxValue - pageSize);
         ArgumentNullException.ThrowIfNull(columns);
         if (timeZone is not (PleasanterTimeZone.User or PleasanterTimeZone.Database))
         {
@@ -116,36 +149,70 @@ public sealed class PleasanterDbClient(
         AddParameter(command, "@user", DbType.Int32, user.UserId);
         AddParameter(command, "@site", DbType.Int64, siteId);
         AddParameter(command, "@after", DbType.Int64, afterId);
+        AddParameter(command, "@offset", DbType.Int64, rowsToSkip);
         AddParameter(command, "@take", DbType.Int32, pageSize + 1);
 
         var records = new List<PleasanterRecord>(pageSize);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         RecordTimeConverter? timeConverter = null;
         HashSet<string>? enabled = null;
+        ColumnReadAccess? access = null;
+        var idColumn = table == PleasanterTable.Issues ? "IssueId" : "ResultId";
+        var offsetPaging = offset.HasValue;
         while (await reader.ReadAsync(cancellationToken))
         {
             if (records.Count == pageSize)
             {
-                return new(records.AsReadOnly(), records[^1].Id);
+                return offsetPaging
+                    ? new(records.AsReadOnly(), null) { NextOffset = rowsToSkip + records.Count }
+                    : new(records.AsReadOnly(), records[^1].Id);
+            }
+
+            if (access is null)
+            {
+                var settings = reader.GetString(6);
+                access = new(settings, user.UserId, reader.IsDBNull(7) ? 0 : reader.GetInt32(7),
+                    reader.GetString(8), Convert.ToInt64(reader.GetValue(9)));
+                if (access.HasRule(idColumn))
+                {
+                    if (afterId != 0)
+                    {
+                        throw new ArgumentException("レコード ID に読取り制御があるサイトにはオフセットを指定してください。", nameof(afterId));
+                    }
+
+                    offsetPaging = true;
+                }
+
+                if (fields.Length > 0)
+                {
+                    enabled = ExtendedColumn.ReadEnabledNames(settings);
+                }
             }
 
             timeConverter ??= new(
                 databaseTimeZone ?? RecordTimeConverter.ResolveDatabaseZone(reader.GetString(5)),
                 storedTimeZone,
                 timeZone == PleasanterTimeZone.User && !reader.IsDBNull(4) ? reader.GetString(4) : null);
-            var record = new PleasanterRecord(
-                reader.GetInt64(0), reader.IsDBNull(1) ? null : reader.GetString(1),
-                timeConverter.Convert(reader.GetDateTime(2)), timeConverter.Convert(reader.GetDateTime(3)));
-            if (fields.Length > 0)
-            {
-                enabled ??= ExtendedColumn.ReadEnabledNames(reader.GetString(6));
-                record = record with { Fields = ExtendedColumn.ReadFields(reader, fields, enabled, timeConverter) };
-            }
-
-            records.Add(record);
+            records.Add(ProjectRecord(reader, idColumn, fields, enabled, timeConverter, access));
         }
 
         return new(records.AsReadOnly(), null);
+    }
+
+    internal static PleasanterRecord ProjectRecord(
+        DbDataReader reader, string idColumn, IReadOnlyList<ExtendedColumn> fields,
+        HashSet<string>? enabled, RecordTimeConverter times, ColumnReadAccess access)
+    {
+        var recordUsers = (RecordUser)Convert.ToInt32(reader.GetValue(10));
+        var record = new PleasanterRecord(
+            access.Allows(idColumn, recordUsers) ? reader.GetInt64(0) : null,
+            access.Allows("Title", recordUsers) && !reader.IsDBNull(1) ? reader.GetString(1) : null,
+            access.Allows("CreatedTime", recordUsers) ? times.Convert(reader.GetDateTime(2)) : null,
+            access.Allows("UpdatedTime", recordUsers) ? times.Convert(reader.GetDateTime(3)) : null);
+        return enabled is null ? record : record with
+        {
+            Fields = ExtendedColumn.ReadFields(reader, fields, enabled, times, access, recordUsers, firstOrdinal: 11)
+        };
     }
 
     private async Task<Dictionary<string, string>> GetColumnTypesAsync(
