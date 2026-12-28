@@ -66,6 +66,35 @@ MySQL は接続セッションの `time_zone` を使います。名前付きゾ�
 
 レコード ID に読取り制御があるサイトでは、次ページの情報を `NextOffset` で返します。その値を `ReadPageAtOffsetAsync` の `offset` に渡し、同じ利用者・サイト・列指定で続きのページを取得してください。途中でレコードや権限が変わる場合、オフセットで取得するページの境界も変わります。
 
+### 絞り込みと並び替え
+
+`ReadViewAsync` で標準 API の `View.ColumnFilterHash` と `View.ColumnSorterHash` に相当する列条件を指定できます。
+
+```csharp
+var view = new PleasanterView
+{
+    Filters =
+    [
+        new("Status", [new(PleasanterFilterOperator.Equal, 100)]),
+        new("NumA",
+        [
+            new(PleasanterFilterOperator.Between, 10m, 50m),
+            new(PleasanterFilterOperator.Equal, 100m)
+        ])
+    ],
+    Sorts = [new("NumA", Descending: true), new("ResultId")]
+};
+var page = await client.ReadViewAsync(
+    new PleasanterUser(verifiedTenantId, verifiedUserId),
+    siteId, view, columns: ["NumA"], cancellationToken: cancellationToken);
+```
+
+`Filters` の各条件は AND、同じ列の `AnyOf` は OR で適用します。範囲の境界は両端を含みます。文字列は完全一致・前方一致・部分一致、数値と日時は一致・上下限・範囲、チェック項目は真偽値で指定できます。日時条件にはオフセット付きの `DateTimeOffset` を渡します。対象は ID、タイトル、本文、状態、管理者、担当者、作成者、更新者、作成・更新日時、`Issues` の開始・完了日時、および有効な追加項目です。
+
+並び順は `Sorts` の指定順です。標準 API と同様に、未指定の更新日時とレコード ID を降順で補います。続きは同じ条件で `NextOffset` を渡してください。ケース比較や文字列順の結果は接続先 DB の照合順序に従います。タイトルの並び替えには `Items.ReferenceId` と `Items.Title` の SELECT 権限が必要です。
+
+条件列は利用者が全レコードで読める項目に限ります。保存済みビュー、リンク先の項目、複数選択項目、全文検索、列をまたぐ OR、否定や任意の API `View` JSON が必要な場合は標準 API を使ってください。 [Pleasanter の列フィルタとソート](https://pleasanter.org/ja/manual/developers-guide/json-data-layout/api-view/api-view-columnfilter/)
+
 ## 個別取得
 
 ```csharp

@@ -95,6 +95,21 @@ public sealed class PleasanterDbClient(
         CancellationToken cancellationToken = default) =>
         ReadAsync(user, siteId, columns ?? [], null, 0, offset, pageSize, timeZone, cancellationToken);
 
+    /// <summary>列フィルタと並び順を指定して一覧を取得する。続きは同じ条件と NextOffset を指定する。</summary>
+    public Task<PleasanterPage> ReadViewAsync(
+        PleasanterUser user,
+        long siteId,
+        PleasanterView view,
+        long offset = 0,
+        IReadOnlyCollection<string>? columns = null,
+        int pageSize = 100,
+        PleasanterTimeZone timeZone = PleasanterTimeZone.User,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(view);
+        return ReadAsync(user, siteId, columns ?? [], null, 0, offset, pageSize, timeZone, cancellationToken, view);
+    }
+
     /// <summary>指定されたレコードを取得する。レコードが存在しないか閲覧できない場合は null を返す。</summary>
     public async Task<PleasanterRecord?> ReadRecordAsync(
         PleasanterUser user,
@@ -118,7 +133,8 @@ public sealed class PleasanterDbClient(
         long? offset,
         int pageSize,
         PleasanterTimeZone timeZone,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        PleasanterView? view = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(user.TenantId);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(user.UserId);
@@ -148,14 +164,47 @@ public sealed class PleasanterDbClient(
         }
 
         var fields = columns.Distinct(StringComparer.Ordinal).Select(ExtendedColumn.Parse).ToArray();
+        var viewQuery = view is null ? null : new ViewQuery(dbms, table, view);
         await using var connection = createConnection();
         await connection.OpenAsync(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = recordId.HasValue ? query.ForRecord(table, fields) : query.For(table, fields);
-        if (fields.Length > 0)
+
+        if (viewQuery is not null)
+        {
+            await using var contextCommand = connection.CreateCommand();
+            contextCommand.CommandText = query.ForViewContext(table);
+            AddScope(contextCommand, user, siteId);
+            await using var context = await contextCommand.ExecuteReaderAsync(cancellationToken);
+            if (!await context.ReadAsync(cancellationToken))
+            {
+                return NotFound;
+            }
+            var settings = context.GetString(0);
+            var department = context.IsDBNull(1) ? 0 : context.GetInt32(1);
+            var groups = context.GetString(2);
+            var mask = Convert.ToInt64(context.GetValue(3));
+            viewQuery.Authorize(settings, new(settings, user.UserId, department, groups, mask));
+            var storageZone = storedTimeZone ?? databaseTimeZone ?? RecordTimeConverter.ResolveDatabaseZone(context.GetString(4));
+            command.CommandText = query.ForView(table, fields, viewQuery);
+            AddParameter(command, "@viewSettings", DbType.String, settings);
+            AddParameter(command, "@viewDept", DbType.Int32, department);
+            AddParameter(command, "@viewGroups", DbType.String, groups);
+            AddParameter(command, "@viewMask", DbType.Int64, mask);
+            foreach (var parameter in viewQuery.Parameters(storageZone))
+            {
+                AddParameter(command, parameter.Name, parameter.Type, parameter.Value);
+            }
+        }
+        else
+        {
+            command.CommandText = recordId.HasValue ? query.ForRecord(table, fields) : query.For(table, fields);
+        }
+
+        var referencedFields = viewQuery is null ? fields : fields.Concat(viewQuery.ExtendedColumns).DistinctBy(field => field.Name).ToArray();
+        if (referencedFields.Length > 0)
         {
             var types = await GetColumnTypesAsync(connection, table, cancellationToken);
-            foreach (var field in fields)
+            foreach (var field in referencedFields)
             {
                 if (!types.TryGetValue(field.Name, out var dataType) || !field.MatchesType(dataType))
                 {
@@ -164,9 +213,7 @@ public sealed class PleasanterDbClient(
             }
         }
 
-        AddParameter(command, "@tenant", DbType.Int32, user.TenantId);
-        AddParameter(command, "@user", DbType.Int32, user.UserId);
-        AddParameter(command, "@site", DbType.Int64, siteId);
+        AddScope(command, user, siteId);
         if (recordId is long id)
         {
             AddParameter(command, "@record", DbType.Int64, id);
@@ -190,9 +237,15 @@ public sealed class PleasanterDbClient(
             // LEFT JOIN はページに行がない場合もサイトの読取り可否を返す。
             if (reader.IsDBNull(0))
             {
-                return recordId.HasValue || Convert.ToInt32(reader.GetValue(reader.FieldCount - 1)) == 0
-                    ? NotFound
-                    : new([], null);
+                if (recordId.HasValue || Convert.ToInt32(reader.GetValue(reader.FieldCount - 1)) == 0)
+                {
+                    return NotFound;
+                }
+                if (viewQuery is not null && Convert.ToInt32(reader.GetValue(reader.FieldCount - 2)) == 0)
+                {
+                    throw new InvalidOperationException("取得中にサイトの設定または利用者の権限が変更されました。");
+                }
+                return new([], null);
             }
 
             if (records.Count == pageSize)
@@ -287,5 +340,12 @@ public sealed class PleasanterDbClient(
         parameter.DbType = type;
         parameter.Value = value;
         command.Parameters.Add(parameter);
+    }
+
+    private static void AddScope(DbCommand command, PleasanterUser user, long siteId)
+    {
+        AddParameter(command, "@tenant", DbType.Int32, user.TenantId);
+        AddParameter(command, "@user", DbType.Int32, user.UserId);
+        AddParameter(command, "@site", DbType.Int64, siteId);
     }
 }
