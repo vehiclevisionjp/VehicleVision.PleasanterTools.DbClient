@@ -71,7 +71,7 @@ internal sealed class ReadQuery
         }
         sql += template.Page
             .Replace("/*FIELDS*/", projection + view?.SortProjection, StringComparison.Ordinal)
-            .Replace("/*ITEMS_JOIN*/", view?.SortsByTitle == true ? template.ItemsJoin : "", StringComparison.Ordinal)
+            .Replace("/*ITEMS_JOIN*/", view?.RequiresItems == true ? template.ItemsJoin : "", StringComparison.Ordinal)
             .Replace("/*VIEW_WHERE*/", view is null ? "" : "AND EXISTS (SELECT 1 FROM view_current)" + view.FilterSql, StringComparison.Ordinal)
             .Replace("/*INNER_ORDER*/", view?.OrderBy ?? template.DefaultOrder, StringComparison.Ordinal)
             .Replace("/*OUTER_ORDER*/", view?.OrderBy ?? """page."RecordId" """, StringComparison.Ordinal)

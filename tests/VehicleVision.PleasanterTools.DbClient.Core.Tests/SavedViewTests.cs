@@ -51,9 +51,61 @@ public sealed class SavedViewTests
     [Fact]
     public void 未対応のフィルタを外して取得することを防ぐ()
     {
-        const string settings = """{"Views":[{"Id":2,"Search":"テスト"}]}""";
+        const string settings = """{"Views":[{"Id":2,"Own":true}]}""";
 
         Assert.Throws<NotSupportedException>(() => SavedView.Load(settings, PleasanterTable.Results, 2, 12, 0, "[]", "UTC"));
+    }
+
+    [Theory]
+    [InlineData(PleasanterDbms.PostgreSql, """view_item."FullText" %> @savedSearch0""", 2)]
+    [InlineData(PleasanterDbms.SqlServer, """CONTAINS(view_item."FullText", @savedSearch0)""", 3)]
+    [InlineData(PleasanterDbms.MySql, """MATCH(view_item.`FullText`) AGAINST (@savedSearch0 IN BOOLEAN MODE)""", 3)]
+    public void 保存済みビューの全文検索を標準のDB検索に渡す(PleasanterDbms dbms, string predicate, int parameterCount)
+    {
+        const string settings = """
+            {"SearchType":10,"GridColumns":["ResultId"],"Views":[{"Id":1,"Search":"aurora orbit or ねびゅら"}]}
+            """;
+        var saved = Assert.IsType<SavedView>(SavedView.Load(settings, PleasanterTable.Results, 1, 12, 0, "[]", "UTC"));
+        var view = new ViewQuery(dbms, PleasanterTable.Results, saved.Query);
+        var query = new ReadQuery(dbms, null, readDatabaseTimeZone: true);
+        var sql = query.ForView(PleasanterTable.Results, saved.Fields, view);
+        var parameters = view.Parameters(TimeZoneInfo.Utc).ToArray();
+
+        Assert.Contains(predicate, sql);
+        Assert.DoesNotContain("aurora", sql);
+        Assert.Equal(parameterCount, parameters.Length);
+        if (dbms == PleasanterDbms.PostgreSql)
+        {
+            Assert.Equal("aurora orbit", parameters[0].Value);
+        }
+        else
+        {
+            Assert.Equal("(\"aurora\" or \"aurora*\")", parameters[0].Value);
+            Assert.Contains("ネビュラ", Assert.IsType<string>(parameters[2].Value));
+        }
+    }
+
+    [Fact]
+    public void 読取り権限のない列を連結したタイトルでの検索を拒否する()
+    {
+        const string settings = """
+            {"SearchType":30,"TitleColumns":["ClassA"],"GridColumns":["ResultId"],"Views":[{"Id":1,"Search":"aurora"}],
+                "ReadColumnAccessControls":[{"ColumnName":"ClassA","Users":[201]}]}
+            """;
+        var saved = Assert.IsType<SavedView>(SavedView.Load(settings, PleasanterTable.Results, 1, 202, 0, "[]", "UTC"));
+        var view = new ViewQuery(PleasanterDbms.PostgreSql, PleasanterTable.Results, saved.Query);
+
+        Assert.Throws<ArgumentException>(() => view.Authorize(settings, new(settings, 202, 0, "[]", 1)));
+    }
+
+    [Fact]
+    public void 部分一致ではワイルドカードを含む語をリテラルとして検索する()
+    {
+        var search = new SavedSearch("q%_![x]", SavedSearchMode.PartialMatch);
+        var plan = search.Compile(PleasanterDbms.SqlServer);
+
+        Assert.Equal("%q!%!_!!![x]%", Assert.Single(plan.Values));
+        Assert.Contains("LIKE @savedSearch0 ESCAPE '!'", plan.Predicate);
     }
 
     [Theory]
