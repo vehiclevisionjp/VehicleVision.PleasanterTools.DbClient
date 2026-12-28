@@ -20,6 +20,8 @@ var page = await client.ReadPageAsync(
 
 標準の PostgreSQL 構成では `schema: "Implem.Pleasanter"` を指定します。ドットを含めて一つのスキーマ名として扱います。省略時の既定値は `public` です。SQL Server では `PleasanterDbms.SqlServer` と、プールが有効な未接続の `SqlConnection` を返す関数を渡します。スキーマの既定値は `dbo` です。SQL Server では互換性レベル 130 以上と `READ_COMMITTED_SNAPSHOT` が必要です。
 
+SQL Server の接続では `QUOTED_IDENTIFIER` を ON にしてください。今回検証した `Microsoft.Data.SqlClient` では接続時に ON です。独自の接続初期化を使う場合も、検索を実行するセッションで ON になるように設定してください。 [SQL Server の QUOTED_IDENTIFIER](https://learn.microsoft.com/en-us/sql/t-sql/statements/set-quoted-identifier-transact-sql)
+
 MySQL 8.0.21 以降では `PleasanterDbms.MySql` と、プールが有効な未接続の MySQL 接続を返す関数を渡します。スキーマを省略すると接続の既定データベースを使用します。権限とレコードを一貫したスナップショットで評価できるよう、InnoDB の通常の分離レベル（READ COMMITTED または REPEATABLE READ）で接続してください。
 
 ## 追加項目
