@@ -16,6 +16,7 @@ internal sealed partial class ExtendedColumn
     }
 
     public string Name { get; }
+    internal string Kind => kind;
 
     public static ExtendedColumn Parse(string name)
     {
