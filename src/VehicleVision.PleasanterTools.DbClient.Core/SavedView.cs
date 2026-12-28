@@ -3,6 +3,8 @@ using System.Text.Json;
 
 namespace VehicleVision.PleasanterTools.DbClient;
 
+internal sealed record SavedLink(bool Multiple, IReadOnlyList<long> SiteIds);
+
 internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, ExtendedColumn[] Fields)
 {
     private static readonly string[] UnsupportedOptions =
@@ -59,10 +61,6 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
             .Select(sort => ReadSort(sort))
             .OfType<PleasanterSort>()
             .ToArray();
-        if (sorts.Any(sort => links.ContainsKey(sort.Column)))
-        {
-            throw new NotSupportedException("リンク先のタイトルによる並び替えには対応していません。");
-        }
         return new(new() { Filters = filters, Sorts = sorts, Search = ReadSearch(root, view), LinkColumns = links }, projected, fields);
     }
 
@@ -104,57 +102,75 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
         ? ["IssueId", "StartTime", "CompletionTime", "WorkValue", "ProgressRate", "RemainingWorkValue", "Status", "Manager", "Owner"]
         : ["ResultId", "Status", "Manager", "Owner"];
 
-    private static IReadOnlyDictionary<string, bool> ReadLinks(JsonElement settings)
+    private static IReadOnlyDictionary<string, SavedLink> ReadLinks(JsonElement settings)
     {
-        var links = Array(Property(settings, "Links"))
-            .Where(link => IsSiteId(Property(link, "SiteId")))
-            .Select(link => Property(link, "ColumnName"))
-            .Where(name => name.ValueKind == JsonValueKind.String)
-            .Select(name => name.GetString()!)
-            .ToHashSet(StringComparer.Ordinal);
+        var links = new Dictionary<string, HashSet<long>>(StringComparer.Ordinal);
+        foreach (var link in Array(Property(settings, "Links")))
+        {
+            if (Property(link, "ColumnName") is { ValueKind: JsonValueKind.String } name)
+            {
+                Add(name.GetString()!, SiteId(Property(link, "SiteId")));
+            }
+        }
         foreach (var column in Array(Property(settings, "Columns")))
         {
             if (Property(column, "ColumnName") is { ValueKind: JsonValueKind.String } name
-                && Property(column, "ChoicesText") is { ValueKind: JsonValueKind.String } choices
-                && HasLinkedChoices(choices.GetString()!))
+                && Property(column, "ChoicesText") is { ValueKind: JsonValueKind.String } choices)
             {
-                links.Add(name.GetString()!);
+                foreach (var site in LinkedChoices(choices.GetString()!))
+                {
+                    Add(name.GetString()!, site);
+                }
             }
         }
-        return links.Where(name => name.StartsWith("Class", StringComparison.Ordinal))
-            .ToDictionary(name => name, name => Property(Column(settings, name), "MultipleSelections").ValueKind == JsonValueKind.True,
-                StringComparer.Ordinal);
+        return links.ToDictionary(pair => pair.Key,
+            pair => new SavedLink(Property(Column(settings, pair.Key), "MultipleSelections").ValueKind == JsonValueKind.True,
+                pair.Value.Order().ToArray()), StringComparer.Ordinal);
+
+        void Add(string name, long site)
+        {
+            if (site <= 0 || !name.StartsWith("Class", StringComparison.Ordinal))
+            {
+                return;
+            }
+            if (!links.TryGetValue(name, out var sites))
+            {
+                sites = [];
+                links.Add(name, sites);
+            }
+            sites.Add(site);
+        }
     }
 
-    private static bool HasLinkedChoices(string choices)
+    private static IEnumerable<long> LinkedChoices(string choices)
     {
         var text = choices.AsSpan().TrimStart();
         if (text.IsEmpty)
         {
-            return false;
+            return [];
         }
         if (text[0] == '[' && text[1..].TrimStart().StartsWith("{", StringComparison.Ordinal))
         {
             try
             {
                 using var json = JsonDocument.Parse(choices);
-                return Array(json.RootElement).Any(link => IsSiteId(Property(link, "SiteId")));
+                return Array(json.RootElement).Select(link => SiteId(Property(link, "SiteId"))).ToArray();
             }
             catch (JsonException)
             {
-                return false;
+                return [];
             }
         }
-        return choices.Split('\n', StringSplitOptions.TrimEntries).Any(line => line.Length >= 5
-            && line.StartsWith("[[", StringComparison.Ordinal) && line.EndsWith("]]", StringComparison.Ordinal)
-            && long.TryParse(line[2..^2].Split(',', 2)[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var id)
-            && id > 0);
+        return choices.Split('\n', StringSplitOptions.TrimEntries)
+            .Where(line => line.Length >= 5 && line.StartsWith("[[", StringComparison.Ordinal) && line.EndsWith("]]", StringComparison.Ordinal))
+            .Select(line => long.TryParse(line[2..^2].Split(',', 2)[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var id)
+                ? id : 0);
     }
 
-    private static bool IsSiteId(JsonElement value) => value.ValueKind == JsonValueKind.Number
-        && value.TryGetInt64(out var id) && id > 0;
+    private static long SiteId(JsonElement value) => value.ValueKind == JsonValueKind.Number
+        && value.TryGetInt64(out var id) ? id : 0;
 
-    private static void ValidateGrid(JsonElement settings, HashSet<string> grid, IReadOnlyDictionary<string, bool> links)
+    private static void ValidateGrid(JsonElement settings, HashSet<string> grid, IReadOnlyDictionary<string, SavedLink> links)
     {
         if (Array(Property(settings, "Columns")).Any(column => Property(column, "ColumnName") is { ValueKind: JsonValueKind.String } name
                 && grid.Contains(name.GetString()!) && !links.ContainsKey(name.GetString()!)
@@ -174,11 +190,12 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
 
     private static PleasanterColumnFilter? ReadFilter(
         JsonElement settings, PleasanterTable table, JsonProperty filter, JsonElement searchTypes, RelativeDates relativeDates,
-        IReadOnlyDictionary<string, bool> links)
+        IReadOnlyDictionary<string, SavedLink> links)
     {
         var kind = ViewQuery.StandardKind(table, filter.Name) ?? ExtendedColumn.Parse(filter.Name).Kind;
         var text = kind is "Text" or "Class" or "Description";
-        var isLink = links.TryGetValue(filter.Name, out var multipleLink);
+        var isLink = links.TryGetValue(filter.Name, out var link);
+        var multipleLink = link?.Multiple == true;
         var (textOperator, multiple) = text
             ? TextMode(settings, searchTypes, filter.Name, isLink, multipleLink)
             : (PleasanterFilterOperator.Equal, kind != "Check");

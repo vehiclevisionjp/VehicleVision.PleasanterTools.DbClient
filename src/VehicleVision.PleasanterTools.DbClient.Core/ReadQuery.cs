@@ -52,6 +52,13 @@ internal sealed class ReadQuery
         return Quote(template.Authorization + template.ViewContext + """ SELECT * FROM view_context;""");
     }
 
+    public string ForLinkContext(PleasanterTable table, LinkTitles titles)
+    {
+        var template = Select(table);
+        return Quote(template.Authorization + template.LinkAccess(titles.SiteParameters)
+            + """ SELECT "SiteId", "ReferenceType", "SiteSettings", "PermissionMask" FROM link_access;""");
+    }
+
     private Template Select(PleasanterTable table, bool individual = false) => table switch
     {
         PleasanterTable.Issues => individual ? issueById : issues,
@@ -61,13 +68,18 @@ internal sealed class ReadQuery
 
     private string Render(Template template, IReadOnlyList<ExtendedColumn>? fields, ViewQuery? view = null)
     {
+        var titles = view?.LinkTitles;
         var projection = fields is { Count: > 0 }
-            ? ", " + string.Join(", ", fields.Select(field => field.SqlProjection))
+            ? ", " + string.Join(", ", fields.Select(field => titles?.Display(field.Name) ?? field.SqlProjection))
             : "";
         var sql = template.Authorization;
         if (view is not null)
         {
             sql += template.ViewContext + template.ViewGuard;
+        }
+        if (titles is not null)
+        {
+            sql += template.LinkAccess(titles.SiteParameters) + titles.VisibleItems(template.SchemaPrefix, MatchesPrincipal());
         }
         sql += template.Page
             .Replace("/*FIELDS*/", projection + view?.SortProjection, StringComparison.Ordinal)
@@ -84,7 +96,8 @@ internal sealed class ReadQuery
     private string Quote(string sql) => mysql ? sql.Replace('"', '`') : sql;
 
     private sealed record Template(
-        string Authorization, string Page, string ViewContext, string ViewGuard, string ItemsJoin, string AttachmentTable, string DefaultOrder);
+        string Authorization, string Page, string ViewContext, string ViewGuard, string ItemsJoin, string AttachmentTable,
+        string DefaultOrder, string SchemaPrefix, Func<string, string> LinkAccess);
 
     private static Template Build(
         PleasanterDbms dbms, string? schema, string table, string id, bool readDatabaseTimeZone, bool individual)
@@ -271,7 +284,24 @@ internal sealed class ReadQuery
         var itemsJoin = $"""
             JOIN {qualifier}"Items" view_item ON view_item."ReferenceId" = r."{id}"
             """;
-        return new(authorization, page, viewContext, viewGuard, itemsJoin, $"{qualifier}\"Binaries\"", $"r.\"{id}\"");
+        return new(authorization, page, viewContext, viewGuard, itemsJoin, $"{qualifier}\"Binaries\"", $"r.\"{id}\"", qualifier, LinkAccess);
+
+        string LinkAccess(string siteParameters) => $"""
+            , link_access AS (
+                SELECT s."SiteId", s."ReferenceType", COALESCE(s."SiteSettings", '') AS "SiteSettings",
+                    (SELECT {sitePermissions}
+                     FROM {qualifier}"Permissions" a
+                     WHERE a."ReferenceId" = permission_source."SiteId" AND {MatchesPrincipal()}
+                    ) & {permissionLimit.Replace("t.\"LockedUser\"", "s.\"LockedUser\"", StringComparison.Ordinal)} AS "PermissionMask"
+                FROM {qualifier}"Sites" s CROSS JOIN principal p
+                LEFT JOIN {qualifier}"Sites" inherited ON inherited."TenantId" = s."TenantId"
+                    AND inherited."SiteId" = s."InheritPermission"
+                LEFT JOIN {qualifier}"Sites" permission_source ON permission_source."TenantId" = inherited."TenantId"
+                    AND permission_source."SiteId" = inherited."InheritPermission"
+                WHERE s."TenantId" = @tenant AND s."SiteId" IN ({siteParameters})
+                    AND s."ReferenceType" IN ('Results', 'Issues')
+            )
+            """;
     }
 
     private static string MatchesPrincipal() => """

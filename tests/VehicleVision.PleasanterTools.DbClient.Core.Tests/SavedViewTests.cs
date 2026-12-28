@@ -51,7 +51,43 @@ public sealed class SavedViewTests
              "Views":[{"Id":1,"ColumnSorterHash":{"ClassA":"asc"}}]}
             """;
 
-        Assert.Throws<NotSupportedException>(() => SavedView.Load(settings, PleasanterTable.Results, 1, 202, 0, "[]", "UTC"));
+        var saved = Assert.IsType<SavedView>(SavedView.Load(settings, PleasanterTable.Results, 1, 202, 0, "[]", "UTC"));
+        var view = new ViewQuery(PleasanterDbms.PostgreSql, PleasanterTable.Results, saved.Query);
+        view.ConfigureLinkTitles(saved.Grid, display: false);
+        Assert.Contains("""SELECT lt."Title" FROM link_items lt""", view.SortProjection);
+        Assert.DoesNotContain("""COALESCE(r."ClassA", '')""", view.SortProjection);
+        Assert.Null(view.LinkTitles!.Display("ClassA"));
+    }
+
+    [Theory]
+    [InlineData(PleasanterDbms.PostgreSql)]
+    [InlineData(PleasanterDbms.SqlServer)]
+    [InlineData(PleasanterDbms.MySql)]
+    public void リンク先の読取り権限とタイトル構成列を表示にもソートにも適用する(PleasanterDbms dbms)
+    {
+        const string settings = """
+            {"GridColumns":["ResultId","ClassA","ClassB"],"Links":[{"ColumnName":"ClassA","SiteId":9003}],
+             "Columns":[{"ColumnName":"ClassB","MultipleSelections":true,"ChoicesText":"[[9004]]"}],
+             "Views":[{"Id":1,"ColumnSorterHash":{"ClassA":"asc"}}]}
+            """;
+        var saved = Assert.IsType<SavedView>(SavedView.Load(settings, PleasanterTable.Results, 1, 202, 0, "[]", "UTC"));
+        var view = new ViewQuery(dbms, PleasanterTable.Results, saved.Query);
+        view.ConfigureLinkTitles(saved.Grid, display: true);
+        var titles = Assert.IsType<LinkTitles>(view.LinkTitles);
+        titles.AddSite(9003, "Results", """{"TitleColumns":["ClassH"],"ReadColumnAccessControls":[{"ColumnName":"ClassH","Users":[201]}]}""",
+            1, 202, 0, "[]");
+        titles.AddSite(9004, "Issues", """{"ReadColumnAccessControls":[{"ColumnName":"Title","RecordUsers":["Manager"]}]}""",
+            0, 202, 0, "[]");
+
+        var sql = new ReadQuery(dbms, "Custom.Schema", readDatabaseTimeZone: true)
+            .ForView(PleasanterTable.Results, saved.Fields, view);
+        sql = sql.Replace('`', '"');
+        Assert.Contains("""(ls."SiteId" = @linkSite1 AND ls."ReferenceType" = 'Issues'""", sql);
+        Assert.DoesNotContain("""(ls."SiteId" = @linkSite0 AND ls."ReferenceType" = 'Results'""", sql);
+        Assert.Contains("""lr."Manager" = @user""", sql);
+        Assert.Contains("""a."ReferenceId" = li."ReferenceId" AND (a."PermissionType" & 1) = 1""", sql);
+        Assert.Contains("""lt."Title" FROM link_items lt""", sql);
+        Assert.Contains("""ls."PermissionMask" = @linkMask0""", sql);
     }
 
     [Theory]
