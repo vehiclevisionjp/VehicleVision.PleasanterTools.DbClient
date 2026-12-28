@@ -8,7 +8,7 @@ internal sealed record SavedSearch(string Text, SavedSearchMode Mode)
 {
     public bool SearchesTitle => Mode is SavedSearchMode.TitlePrefix or SavedSearchMode.TitleContains;
 
-    public SearchPlan Compile(PleasanterDbms dbms)
+    public SearchPlan Compile(PleasanterDbms dbms, AttachmentSearch? attachments = null)
     {
         var alternatives = new List<string>();
         var values = new List<string>();
@@ -38,7 +38,11 @@ internal sealed record SavedSearch(string Text, SavedSearchMode Mode)
                 {
                     throw new ArgumentException("全文検索キーワードが SQL Server の文字数上限を超えています。");
                 }
-                clauses.Add(Comparison(dbms, $"@savedSearch{values.Count}"));
+                var parameter = $"@savedSearch{values.Count}";
+                var item = Comparison(dbms, parameter);
+                clauses.Add(Mode == SavedSearchMode.FullText && attachments is not null
+                    ? $"({item} OR {attachments.Match(parameter)})"
+                    : item);
                 values.Add(term);
             }
             alternatives.Add("(" + string.Join(" AND ", clauses) + ")");

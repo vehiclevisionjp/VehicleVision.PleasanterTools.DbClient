@@ -1,12 +1,19 @@
 using System.Collections.ObjectModel;
 using System.Data.Common;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace VehicleVision.PleasanterTools.DbClient;
 
 internal sealed partial class ExtendedColumn
 {
+    private static readonly JsonSerializerOptions AttachmentJson = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+
     private readonly string kind;
 
     private ExtendedColumn(string name, string kind)
@@ -27,10 +34,22 @@ internal sealed partial class ExtendedColumn
             : throw new ArgumentException($"追加項目として指定できない列です: {name}", nameof(name));
     }
 
-    internal static ExtendedColumn ParseGridColumn(PleasanterTable table, string name) =>
-        name == "RemainingWorkValue" && table == PleasanterTable.Issues
-            ? new(name, "Num")
-            : ViewQuery.StandardKind(table, name) is { } kind ? new(name, kind) : Parse(name);
+    internal static bool IsAttachment(string name) => AttachmentName().IsMatch(name);
+
+    internal static ExtendedColumn FromAttachment(string name) => new(name, "Attachments");
+
+    internal static ExtendedColumn ParseGridColumn(PleasanterTable table, string name)
+    {
+        if (IsAttachment(name))
+        {
+            return FromAttachment(name);
+        }
+        if (name == "RemainingWorkValue" && table == PleasanterTable.Issues)
+        {
+            return new(name, "Num");
+        }
+        return ViewQuery.StandardKind(table, name) is { } kind ? new(name, kind) : Parse(name);
+    }
 
     internal string SqlProjection => Name == "RemainingWorkValue"
         ? "r.\"WorkValue\" * (1 - r.\"ProgressRate\" / 100.0) AS \"RemainingWorkValue\""
@@ -43,9 +62,12 @@ internal sealed partial class ExtendedColumn
     [GeneratedRegex(@"\A(Class|Num|Date|Description|Check)(?:[A-Z]|(?!000)[0-9]{3}|[1-9][0-9]{3})\z")]
     private static partial Regex ColumnName();
 
+    [GeneratedRegex(@"\AAttachments(?:[A-Z]|(?!000)[0-9]{3}|[1-9][0-9]{3})\z")]
+    private static partial Regex AttachmentName();
+
     public bool MatchesType(string dataType) => kind switch
     {
-        "Class" or "Description" or "Text" => dataType is "character varying" or "character" or "text"
+        "Class" or "Description" or "Text" or "Attachments" => dataType is "character varying" or "character" or "text"
             or "varchar" or "nvarchar" or "char" or "nchar" or "ntext" or "tinytext" or "mediumtext" or "longtext",
         "Num" => dataType is "numeric" or "decimal" or "money" or "smallmoney",
         "Date" => dataType is "timestamp without time zone" or "datetime" or "datetime2" or "smalldatetime",
@@ -149,9 +171,24 @@ internal sealed partial class ExtendedColumn
             "Num" when savedGrid => reader.GetDecimal(ordinal),
             "Num" => settings.NumericSettings.GetValueOrDefault(Name).Round(reader.GetDecimal(ordinal)),
             "Check" => Convert.ToBoolean(reader.GetValue(ordinal)),
+            "Attachments" => ReadAttachmentMetadata(reader.GetString(ordinal)),
             "Int" => Convert.ToInt32(reader.GetValue(ordinal)),
             "Id" => reader.GetInt64(ordinal),
             _ => reader.GetString(ordinal)
         };
     }
+
+    private static string? ReadAttachmentMetadata(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return null;
+        }
+        var attachments = JsonSerializer.Deserialize<AttachmentMetadata[]>(json, AttachmentJson) ?? [];
+        var active = attachments.Where(file => file.Deleted != true)
+            .Select(file => new { file.Guid, file.Name, file.Size, file.HashCode }).ToArray();
+        return active.Length == 0 ? null : JsonSerializer.Serialize(active, AttachmentJson);
+    }
+
+    private sealed record AttachmentMetadata(string? Guid, string? Name, long? Size, string? HashCode, bool? Deleted);
 }
