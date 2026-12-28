@@ -1,16 +1,16 @@
 param([string]$Version = '')
-# Windows と Linux 共通の .NET 10 ランタイム依存配布物を生成する。
+# NuGet パッケージとライセンスを含む配布物を生成する。
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path $PSScriptRoot -Parent
 $packageRoot = Join-Path $repoRoot ('artifacts/package-' + [Guid]::NewGuid().ToString('N'))
 $appDirectory = Join-Path $packageRoot 'app'
-$project = Join-Path $repoRoot 'src/VehicleVision.PleasanterTools.Template.Cli/VehicleVision.PleasanterTools.Template.Cli.csproj'
+$project = Join-Path $repoRoot 'src/VehicleVision.PleasanterTools.DbClient.Core/VehicleVision.PleasanterTools.DbClient.Core.csproj'
 $versionArguments = @()
 [xml]$props = Get-Content -LiteralPath (Join-Path $repoRoot 'Directory.Build.props') -Raw
 $zipVersion = if ($Version) { $Version } else { $props.SelectSingleNode('//VersionPrefix').InnerText.Trim() }
-$zipName = "VehicleVision.PleasanterTools.Template-$zipVersion-portable.zip"
+$zipName = "VehicleVision.PleasanterTools.DbClient-$zipVersion-portable.zip"
 if ($Version) { $versionArguments = @("-p:Version=$Version") }
-dotnet publish $project -c Release --no-restore --no-self-contained -p:UseAppHost=false -p:DebugType=None -p:DebugSymbols=false -o $appDirectory @versionArguments
+dotnet pack $project -c Release --no-restore -o $appDirectory @versionArguments
 if ($LASTEXITCODE -ne 0) { throw '配布物の生成に失敗しました。' }
 foreach ($file in @('LICENSE', 'LICENSING.md', 'LICENSE-COMMERCIAL.md', 'NOTICE', 'README.md')) {
     Copy-Item -LiteralPath (Join-Path $repoRoot $file) -Destination $appDirectory

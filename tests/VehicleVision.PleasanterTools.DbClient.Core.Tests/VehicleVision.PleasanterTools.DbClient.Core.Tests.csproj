@@ -7,7 +7,6 @@
   <ItemGroup>
     <PackageReference Include="coverlet.collector" Version="10.1.1" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
-    <PackageReference Include="VehicleVision.PleasanterTools.Core.Cli.Testing" Version="0.9.0" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="4.0.1" />
   </ItemGroup>
@@ -17,7 +16,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\VehicleVision.PleasanterTools.Template.Cli\VehicleVision.PleasanterTools.Template.Cli.csproj" />
+    <ProjectReference Include="..\..\src\VehicleVision.PleasanterTools.DbClient.Core\VehicleVision.PleasanterTools.DbClient.Core.csproj" />
   </ItemGroup>
 
 </Project>

@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/VehicleVision.PleasanterTools.DbClient.Core/VehicleVision.PleasanterTools.DbClient.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/VehicleVision.PleasanterTools.DbClient.Core.Tests/VehicleVision.PleasanterTools.DbClient.Core.Tests.csproj" />
+  </Folder>
+</Solution>

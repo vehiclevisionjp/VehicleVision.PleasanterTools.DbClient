@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <PackageId>VehicleVision.PleasanterTools.DbClient</PackageId>
+    <Description>プリザンターの閲覧権限を適用する読み取り専用 .NET DB クライアント</Description>
+    <PackageLicenseFile>LICENSING.md</PackageLicenseFile>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="VehicleVision.PleasanterTools.DbClient.Core.Tests" />
+    <None Include="../../LICENSE;../../LICENSING.md;../../LICENSE-COMMERCIAL.md;../../NOTICE;../../README.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
+
+</Project>
