@@ -117,7 +117,11 @@ var page = await client.ReadSavedViewAsync(
 
 #### リンク項目
 
-保存済みビューで他のテーブルを選択肢にした分類項目を表示・絞り込みできます。標準 API の `KeyValues` と `ApiColumnValueDisplayType = "Value"` に合わせ、単一選択は保存されたリンク先 ID の文字列、複数選択は ID の JSON 配列を格納した文字列を返します。条件はリンク元の保存値に適用するため、リンク先を閲覧できないユーザーにも、リンク元の項目を読める場合はその保存値が返ります。リンク先の表示名による並び替えや、リンク先テーブルの列が必要な場合は標準 API を利用してください。 [リンクの設定](https://www.pleasanter.org/ja/manual/table-management-choices-text-link)
+保存済みビューで他のテーブルを選択肢にした分類項目を表示・絞り込みできます。既定の返却値は、標準 API の `KeyValues` と `ApiColumnValueDisplayType = "Value"` に合わせたリンク先 ID です。単一選択は ID の文字列、複数選択は ID の JSON 配列を格納した文字列を返します。絞り込みはどちらの表示形式でもリンク元に保存した ID に適用します。 [リンクの設定](https://www.pleasanter.org/ja/manual/table-management-choices-text-link)
+
+`PleasanterDbClient` の初期化時に `DisplayLinkTitles = true` を指定すると、一覧のリンク項目に Issues・Results のリンク先タイトルを表示します。リンク項目だけに標準 API の `Text` 形式を指定したときと同様に、複数選択は選択順のままコンマ区切りで表示します。タイトルを閲覧できない場合は保存された ID を使った表示になります。 [標準 API の表示形式](https://www.pleasanter.org/ja/manual/developers-guide/json-data-layout/api-view/api-view-apidatatype/)
+
+保存済みビューのソータに単一選択のリンク項目を指定すると、表示形式にかかわらず、閲覧可能なリンク先タイトルで並び替えます。閲覧できないタイトルは空として扱い、後続のソータを適用します。これらのビューを読み取る DB ロールには、`Items.ReferenceId`、`SiteId`、`ReferenceType`、`Title` の SELECT 権限が必要です。タイトルに担当者などのレコード別読取り制御がある場合は、リンク先テーブルの対応する列も参照します。
 
 ビューに保存された検索キーワードは、テーブルの検索方式に従って既存の `Items` の検索データに適用します。全文検索を選んだテーブルでは PostgreSQL の `pg_trgm`、SQL Server の全文検索、MySQL の FULLTEXT インデックスが必要です。並び順や返却項目はビューに従います。
 

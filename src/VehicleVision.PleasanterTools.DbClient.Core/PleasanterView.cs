@@ -10,7 +10,7 @@ public sealed record PleasanterView
     public IReadOnlyList<PleasanterColumnFilter> Filters { get; init; } = [];
     public IReadOnlyList<PleasanterSort> Sorts { get; init; } = [];
     internal SavedSearch? Search { get; init; }
-    internal IReadOnlyDictionary<string, bool>? LinkColumns { get; init; }
+    internal IReadOnlyDictionary<string, SavedLink>? LinkColumns { get; init; }
 }
 
 /// <summary>同じ列に対し、いずれかの値条件に一致するレコードを取得する。</summary>
@@ -38,12 +38,13 @@ internal sealed class ViewQuery
     private readonly HashSet<string> nullableNumbers = new(StringComparer.Ordinal);
     private readonly string id;
     private readonly SavedSearch? search;
-    private readonly IReadOnlyDictionary<string, bool>? linkColumns;
+    private readonly IReadOnlyDictionary<string, SavedLink>? linkColumns;
     private SavedSearch.SearchPlan? searchPlan;
     private AttachmentSearch? attachmentSearch;
 
     public IReadOnlyList<ExtendedColumn> ExtendedColumns { get; }
     public IReadOnlyList<ExtendedColumn> AttachmentColumns => attachmentSearch?.Columns ?? [];
+    public LinkTitles? LinkTitles { get; private set; }
     public bool RequiresItems => searchPlan is { Values.Length: > 0 } || sorts.Any(sort => sort.Column == "Title");
 
     public ViewQuery(PleasanterDbms dbms, PleasanterTable table, PleasanterView view)
@@ -188,6 +189,20 @@ internal sealed class ViewQuery
 
     public string SortProjection => string.Concat(sorts.Select((sort, index) => $", {SortExpression(sort)} AS \"ViewSort{index}\""));
 
+    public void ConfigureLinkTitles(IReadOnlySet<string> grid, bool display)
+    {
+        if (linkColumns is null || linkColumns.Count == 0)
+        {
+            return;
+        }
+        var projection = display ? grid.Where(linkColumns.ContainsKey).ToArray() : [];
+        var order = sorts.Select(sort => sort.Column).Where(linkColumns.ContainsKey).ToArray();
+        if (projection.Length > 0 || order.Length > 0)
+        {
+            LinkTitles = new(dbms, linkColumns, projection, order);
+        }
+    }
+
     public string OrderBy => string.Join(", ", sorts.Select((sort, index) =>
         $"\"ViewSort{index}\"{(sort.Descending ? " DESC" : " ASC")}"));
 
@@ -247,6 +262,10 @@ internal sealed class ViewQuery
 
     private string SortExpression(PleasanterSort sort)
     {
+        if (LinkTitles?.Sort(sort.Column) is { } title)
+        {
+            return title;
+        }
         if (sort.Column == "Title")
         {
             return """COALESCE(view_item."Title", '')""";
