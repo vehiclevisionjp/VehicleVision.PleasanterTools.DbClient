@@ -11,6 +11,7 @@ public enum PleasanterDbms { PostgreSql, SqlServer, MySql }
 public enum PleasanterTable { Issues, Results }
 
 public enum PleasanterTimeZone { User, Database }
+public enum PleasanterPageStatus { Ok, NotFound }
 
 /// <summary>サーバー側で本人確認を済ませた、接続先 Pleasanter の利用者。</summary>
 public readonly record struct PleasanterUser(int TenantId, int UserId);
@@ -33,6 +34,7 @@ public sealed record PleasanterRecord(
 public sealed record PleasanterPage(IReadOnlyList<PleasanterRecord> Records, long? NextAfterId)
 {
     public long? NextOffset { get; init; }
+    public PleasanterPageStatus Status { get; init; } = PleasanterPageStatus.Ok;
 }
 
 /// <summary>Pleasanter の通常テーブルを読み取り専用で参照する。</summary>
@@ -50,6 +52,8 @@ public sealed class PleasanterDbClient(
     TimeZoneInfo? databaseTimeZone = null,
     TimeZoneInfo? storedTimeZone = null)
 {
+    private static readonly PleasanterPage NotFound = new([], null) { Status = PleasanterPageStatus.NotFound };
+
     private readonly Func<DbConnection> createConnection = createConnection
         ?? throw new ArgumentNullException(nameof(createConnection));
 
@@ -78,7 +82,7 @@ public sealed class PleasanterDbClient(
         int pageSize = 100,
         PleasanterTimeZone timeZone = PleasanterTimeZone.User,
         CancellationToken cancellationToken = default) =>
-        ReadAsync(user, siteId, columns, afterId, null, pageSize, timeZone, cancellationToken);
+        ReadAsync(user, siteId, columns, null, afterId, null, pageSize, timeZone, cancellationToken);
 
     /// <summary>レコード ID に読取り制御がある場合も、ID を使用せずに続きのページを取得する。</summary>
     public Task<PleasanterPage> ReadPageAtOffsetAsync(
@@ -89,12 +93,27 @@ public sealed class PleasanterDbClient(
         int pageSize = 100,
         PleasanterTimeZone timeZone = PleasanterTimeZone.User,
         CancellationToken cancellationToken = default) =>
-        ReadAsync(user, siteId, columns ?? [], 0, offset, pageSize, timeZone, cancellationToken);
+        ReadAsync(user, siteId, columns ?? [], null, 0, offset, pageSize, timeZone, cancellationToken);
+
+    /// <summary>指定されたレコードを取得する。レコードが存在しないか閲覧できない場合は null を返す。</summary>
+    public async Task<PleasanterRecord?> ReadRecordAsync(
+        PleasanterUser user,
+        long siteId,
+        long recordId,
+        IReadOnlyCollection<string>? columns = null,
+        PleasanterTimeZone timeZone = PleasanterTimeZone.User,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(recordId);
+        var result = await ReadAsync(user, siteId, columns ?? [], recordId, 0, null, 1, timeZone, cancellationToken);
+        return result.Records.Count == 0 ? null : result.Records[0];
+    }
 
     private async Task<PleasanterPage> ReadAsync(
         PleasanterUser user,
         long siteId,
         IReadOnlyCollection<string> columns,
+        long? recordId,
         long afterId,
         long? offset,
         int pageSize,
@@ -120,7 +139,7 @@ public sealed class PleasanterDbClient(
 
         if (!sites.TryGetValue((user.TenantId, siteId), out var table))
         {
-            return new([], null);
+            return NotFound;
         }
 
         if (System.Transactions.Transaction.Current is not null)
@@ -132,7 +151,7 @@ public sealed class PleasanterDbClient(
         await using var connection = createConnection();
         await connection.OpenAsync(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = query.For(table, fields);
+        command.CommandText = recordId.HasValue ? query.ForRecord(table, fields) : query.For(table, fields);
         if (fields.Length > 0)
         {
             var types = await GetColumnTypesAsync(connection, table, cancellationToken);
@@ -148,9 +167,16 @@ public sealed class PleasanterDbClient(
         AddParameter(command, "@tenant", DbType.Int32, user.TenantId);
         AddParameter(command, "@user", DbType.Int32, user.UserId);
         AddParameter(command, "@site", DbType.Int64, siteId);
-        AddParameter(command, "@after", DbType.Int64, afterId);
-        AddParameter(command, "@offset", DbType.Int64, rowsToSkip);
-        AddParameter(command, "@take", DbType.Int32, pageSize + 1);
+        if (recordId is long id)
+        {
+            AddParameter(command, "@record", DbType.Int64, id);
+        }
+        else
+        {
+            AddParameter(command, "@after", DbType.Int64, afterId);
+            AddParameter(command, "@offset", DbType.Int64, rowsToSkip);
+            AddParameter(command, "@take", DbType.Int32, pageSize + 1);
+        }
 
         var records = new List<PleasanterRecord>(pageSize);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -161,6 +187,14 @@ public sealed class PleasanterDbClient(
         var offsetPaging = offset.HasValue;
         while (await reader.ReadAsync(cancellationToken))
         {
+            // LEFT JOIN はページに行がない場合もサイトの読取り可否を返す。
+            if (reader.IsDBNull(0))
+            {
+                return recordId.HasValue || Convert.ToInt32(reader.GetValue(reader.FieldCount - 1)) == 0
+                    ? NotFound
+                    : new([], null);
+            }
+
             if (records.Count == pageSize)
             {
                 return offsetPaging
