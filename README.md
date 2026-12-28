@@ -113,7 +113,11 @@ var page = await client.ReadSavedViewAsync(
 
 期間末は標準 API と同じように `Rds.MinimumTime` を差し引き、比較境界を秒単位に切り捨てます。Pleasanter 側の既定値 3 ミリ秒を変更している場合は、クライアント作成時に `RelativeDateMinimumTimeMilliseconds` に同じ値を設定してください。日付だけを入力する完了日時列では、標準 API と同じ翌日基準で保存時刻を照合します。
 
-自分・未完了などの簡易フィルタ、履歴、全文検索、リンク項目、複数選択やセッションのフィルタを引き継ぐビューは標準 API を利用してください。 [Pleasanter の日付フィルタ](https://pleasanter.org/ja/manual/server-script-view-filters)
+自分・未完了などの簡易フィルタ、履歴、リンク項目、複数選択やセッションのフィルタを引き継ぐビューは標準 API を利用してください。 [Pleasanter の日付フィルタ](https://pleasanter.org/ja/manual/server-script-view-filters)
+
+ビューに保存された検索キーワードは、テーブルの検索方式に従って既存の `Items` の検索データに適用します。全文検索を選んだテーブルでは PostgreSQL の `pg_trgm`、SQL Server の全文検索、MySQL の FULLTEXT インデックスが必要です。並び順や返却項目はビューに従います。
+
+検索対象は Pleasanter が作成したレコードの検索データです。項目の読取り権限や検索対象の設定を変更したら、Pleasanter で検索インデックスを再構築してください。DB の読み取り用ロールには `Items.ReferenceId` と、検索方式に応じて `Items.FullText` または `Items.Title` の参照権限が必要です。添付文書の内容を含む検索や横断検索は標準 API または Pleasanter の画面を利用してください。 [検索方式](https://www.pleasanter.org/ja/manual/managers-guide/manage-table/search/table-management-search-type/) · [検索データの設定](https://www.pleasanter.org/ja/manual/managers-guide/manage-table/search/fulltext-settings/)
 
 ## 個別取得
 
