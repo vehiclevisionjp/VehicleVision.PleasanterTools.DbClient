@@ -1,0 +1,239 @@
+using System.Globalization;
+using System.Text.Json;
+
+namespace VehicleVision.PleasanterTools.DbClient;
+
+internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, ExtendedColumn[] Fields)
+{
+    private static readonly string[] UnsupportedOptions =
+    [
+        "Incomplete", "Own", "NearCompletionTime", "Delay", "Overdue", "Search", "KeepFilterState",
+        "KeepSorterState", "ColumnFilterNegatives", "ColumnFilterExpressions", "ViewExtensionsHash", "ShowHistory",
+        "MergeSessionViewFilters", "MergeSessionViewSorters", "OnSelectingWhere", "OnSelectingOrderBy", "ColumnPlaceholders"
+    ];
+
+    public static SavedView? Load(
+        string settings, PleasanterTable table, int viewId, int userId, int deptId, string groupsJson, string userZone)
+    {
+        using var json = JsonDocument.Parse(settings);
+        var root = json.RootElement;
+        var view = Array(Property(root, "Views"))
+            .Where(item => Property(item, "Id") is { ValueKind: JsonValueKind.Number } id
+                && id.TryGetInt32(out var candidate) && candidate == viewId)
+            .SingleOrDefault();
+        if (view.ValueKind == JsonValueKind.Undefined || !CanUse(view, userId, deptId, groupsJson))
+        {
+            return null;
+        }
+
+        if (UnsupportedOptions.Any(name => HasValue(Property(view, name))))
+        {
+            throw new NotSupportedException("保存済みビューに未対応の一覧条件が含まれています。");
+        }
+
+        var configuredColumns = Property(view, "GridColumns");
+        if (configuredColumns.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+        {
+            configuredColumns = Property(root, "GridColumns");
+        }
+        var grid = configuredColumns.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null
+            ? DefaultGrid(table)
+            : Array(configuredColumns).Select(item => item.GetString() ?? throw new JsonException("一覧項目名が空です。")).ToArray();
+        var id = table == PleasanterTable.Issues ? "IssueId" : "ResultId";
+        var projected = grid.ToHashSet(StringComparer.Ordinal);
+        var fields = grid.Distinct(StringComparer.Ordinal)
+            .Where(name => name != id && name is not ("Title" or "CreatedTime" or "UpdatedTime"))
+            .Select(name => ExtendedColumn.ParseGridColumn(table, name)).ToArray();
+        ValidateGrid(root, projected);
+
+        var searchTypes = Property(view, "ColumnFilterSearchTypes");
+        var filters = Object(Property(view, "ColumnFilterHash"))
+            .Where(filter => HasValue(filter.Value))
+            .Select(filter => ReadFilter(root, table, filter, searchTypes, userZone))
+            .ToArray();
+        var sorts = Object(Property(view, "ColumnSorterHash"))
+            .Select(sort => ReadSort(sort))
+            .OfType<PleasanterSort>()
+            .ToArray();
+        return new(new() { Filters = filters, Sorts = sorts }, projected, fields);
+    }
+
+    private static bool CanUse(JsonElement view, int userId, int deptId, string groupsJson)
+    {
+        var users = Array(Property(view, "Users")).Select(value => value.GetInt32()).ToArray();
+        var depts = Array(Property(view, "Depts")).Select(value => value.GetInt32()).ToArray();
+        var groups = Array(Property(view, "Groups")).Select(value => value.GetInt32()).ToArray();
+        return (users.Length == 0 && depts.Length == 0 && groups.Length == 0)
+            || users.Contains(userId)
+            || (deptId > 0 && depts.Contains(deptId))
+            || (groups.Length > 0 && (JsonSerializer.Deserialize<int[]>(groupsJson) ?? []).Intersect(groups).Any());
+    }
+
+    private static string[] DefaultGrid(PleasanterTable table) => table == PleasanterTable.Issues
+        ? ["IssueId", "StartTime", "CompletionTime", "WorkValue", "ProgressRate", "RemainingWorkValue", "Status", "Manager", "Owner"]
+        : ["ResultId", "Status", "Manager", "Owner"];
+
+    private static void ValidateGrid(JsonElement settings, HashSet<string> grid)
+    {
+        if (Array(Property(settings, "Links")).Any(link => Property(link, "ColumnName").ValueKind == JsonValueKind.String
+                && grid.Contains(Property(link, "ColumnName").GetString()!))
+            || Array(Property(settings, "Columns")).Any(column => Property(column, "ColumnName").ValueKind == JsonValueKind.String
+                && grid.Contains(Property(column, "ColumnName").GetString()!)
+                && Property(column, "MultipleSelections").ValueKind == JsonValueKind.True))
+        {
+            throw new NotSupportedException("リンク項目と複数選択項目を含む保存済みビューには対応していません。");
+        }
+    }
+
+    private static PleasanterSort? ReadSort(JsonProperty sort) => sort.Value.ToString().ToLowerInvariant() switch
+    {
+        "asc" or "0" => new(sort.Name),
+        "desc" or "1" => new(sort.Name, Descending: true),
+        "release" or "2" => null,
+        _ => throw new NotSupportedException("保存済みビューの並び順を解釈できません。")
+    };
+
+    private static PleasanterColumnFilter ReadFilter(
+        JsonElement settings, PleasanterTable table, JsonProperty filter, JsonElement searchTypes, string userZone)
+    {
+        var kind = ViewQuery.StandardKind(table, filter.Name) ?? ExtendedColumn.Parse(filter.Name).Kind;
+        var text = kind is "Text" or "Class" or "Description";
+        var (textOperator, multiple) = text
+            ? TextMode(settings, searchTypes, filter.Name)
+            : (PleasanterFilterOperator.Equal, kind != "Check");
+        using var list = multiple && filter.Value.ValueKind == JsonValueKind.String
+            && filter.Value.GetString()!.TrimStart().StartsWith('[')
+            ? JsonDocument.Parse(filter.Value.GetString()!)
+            : null;
+        var source = list?.RootElement ?? filter.Value;
+        var values = multiple && source.ValueKind == JsonValueKind.Array ? Array(source).Select(ValueText) : [ValueText(source)];
+        var conditions = values.Select(value => ReadCondition(kind, value, textOperator, userZone)).ToArray();
+        if (conditions.Length == 0)
+        {
+            throw new NotSupportedException("保存済みビューに空の列条件が含まれています。");
+        }
+        return new(filter.Name, conditions);
+    }
+
+    private static (PleasanterFilterOperator Operator, bool Multiple) TextMode(
+        JsonElement settings, JsonElement searchTypes, string name)
+    {
+        var column = Array(Property(settings, "Columns"))
+            .FirstOrDefault(item => Property(item, "ColumnName") is { ValueKind: JsonValueKind.String } columnName
+                && columnName.ValueEquals(name));
+        var hasChoices = HasValue(Property(column, "ChoicesText"));
+        var mode = Property(searchTypes, name);
+        if (mode.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+        {
+            mode = Property(column, "SearchType");
+        }
+        if (mode.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+        {
+            return hasChoices ? (PleasanterFilterOperator.Equal, true) : (PleasanterFilterOperator.Contains, false);
+        }
+        return mode.ToString().ToLowerInvariant() switch
+        {
+            "1" or "partialmatch" => (PleasanterFilterOperator.Contains, hasChoices),
+            "2" or "exactmatch" => (PleasanterFilterOperator.Equal, hasChoices),
+            "3" or "forwardmatch" => (PleasanterFilterOperator.StartsWith, hasChoices),
+            "11" or "partialmatchmultiple" => (PleasanterFilterOperator.Contains, true),
+            "12" or "exactmatchmultiple" => (PleasanterFilterOperator.Equal, true),
+            "13" or "forwardmatchmultiple" => (PleasanterFilterOperator.StartsWith, true),
+            _ => throw new NotSupportedException("保存済みビューの文字列検索タイプを解釈できません。")
+        };
+    }
+
+    private static PleasanterFilterValue ReadCondition(string kind, string value, PleasanterFilterOperator textOperator, string userZone)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            throw new NotSupportedException("空欄に一致する保存済みフィルタには対応していません。");
+        }
+        if (kind is "Text" or "Class" or "Description")
+        {
+            return new(textOperator, value);
+        }
+        if (kind == "Check")
+        {
+            return new(PleasanterFilterOperator.Equal, value.ToLowerInvariant() switch
+            {
+                "1" or "true" => true,
+                "2" or "false" => false,
+                _ => throw new NotSupportedException("保存済みビューのチェック項目の条件を解釈できません。")
+            });
+        }
+
+        var bounds = value.Split(',', 2, StringSplitOptions.TrimEntries);
+        if (bounds.Length == 1)
+        {
+            return new(kind == "Date" ? PleasanterFilterOperator.AtLeast : PleasanterFilterOperator.Equal,
+                FilterValue(kind, bounds[0], userZone));
+        }
+        if (bounds[0].Length == 0)
+        {
+            return new(PleasanterFilterOperator.AtMost, FilterValue(kind, bounds[1], userZone));
+        }
+        var lower = FilterValue(kind, bounds[0], userZone);
+        return bounds[1].Length == 0
+            ? new(PleasanterFilterOperator.AtLeast, lower)
+            : new(PleasanterFilterOperator.Between, lower, FilterValue(kind, bounds[1], userZone));
+    }
+
+    private static object FilterValue(string kind, string value, string userZone) => kind switch
+    {
+        "Id" when long.TryParse(value, CultureInfo.InvariantCulture, out var id) => id,
+        "Int" when int.TryParse(value, CultureInfo.InvariantCulture, out var number) => number,
+        "Num" when decimal.TryParse(value, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
+            CultureInfo.InvariantCulture, out var number) => number,
+        "Date" => LocalDate(value, userZone),
+        _ => throw new NotSupportedException("保存済みビューの日付または数値の条件を解釈できません。")
+    };
+
+    private static DateTimeOffset LocalDate(string value, string userZone)
+    {
+        string[] formats = ["yyyy/M/d", "yyyy/M/d H:m", "yyyy/M/d H:m:s.FFFFFFF", "yyyy-M-d", "yyyy-M-d H:m",
+            "yyyy-M-d H:m:s.FFFFFFF", "yyyy-M-d'T'H:m:s.FFFFFFF"];
+        if (string.IsNullOrWhiteSpace(userZone)
+            || !DateTime.TryParseExact(value, formats, CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
+        {
+            throw new NotSupportedException("保存済みビューの日付条件には固定日時と利用者のタイムゾーンが必要です。");
+        }
+        var zone = TimeZoneInfo.FindSystemTimeZoneById(userZone.Trim());
+        if (zone.IsInvalidTime(date) || zone.IsAmbiguousTime(date))
+        {
+            throw new NotSupportedException("保存済みビューの日付条件を一つの時刻に特定できません。");
+        }
+        return new(date, zone.GetUtcOffset(date));
+    }
+
+    private static string ValueText(JsonElement value) => value.ValueKind switch
+    {
+        JsonValueKind.String or JsonValueKind.True or JsonValueKind.False or JsonValueKind.Number => value.ToString(),
+        _ => throw new NotSupportedException("保存済みビューの列条件を解釈できません。")
+    };
+
+    private static bool HasValue(JsonElement value) => value.ValueKind switch
+    {
+        JsonValueKind.Undefined or JsonValueKind.Null or JsonValueKind.False => false,
+        JsonValueKind.String => value.GetString()!.Length > 0,
+        JsonValueKind.Array => value.GetArrayLength() > 0,
+        JsonValueKind.Object => value.EnumerateObject().Any(),
+        _ => true
+    };
+
+    private static JsonElement Property(JsonElement parent, string name)
+    {
+        if (parent.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+        {
+            return default;
+        }
+        return parent.EnumerateObject().Where(item => item.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+            .SingleOrDefault().Value;
+    }
+
+    private static IEnumerable<JsonElement> Array(JsonElement value) =>
+        value.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null ? [] : value.EnumerateArray();
+
+    private static IEnumerable<JsonProperty> Object(JsonElement value) =>
+        value.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null ? [] : value.EnumerateObject();
+}

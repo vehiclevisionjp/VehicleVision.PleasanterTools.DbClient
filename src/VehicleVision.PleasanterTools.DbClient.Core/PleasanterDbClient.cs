@@ -110,6 +110,20 @@ public sealed class PleasanterDbClient(
         return ReadAsync(user, siteId, columns ?? [], null, 0, offset, pageSize, timeZone, cancellationToken, view);
     }
 
+    /// <summary>サイトに保存されたビューの列条件、並び順と一覧項目でページを取得する。</summary>
+    public Task<PleasanterPage> ReadSavedViewAsync(
+        PleasanterUser user,
+        long siteId,
+        int viewId,
+        long offset = 0,
+        int pageSize = 100,
+        PleasanterTimeZone timeZone = PleasanterTimeZone.User,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(viewId);
+        return ReadAsync(user, siteId, [], null, 0, offset, pageSize, timeZone, cancellationToken, savedViewId: viewId);
+    }
+
     /// <summary>指定されたレコードを取得する。レコードが存在しないか閲覧できない場合は null を返す。</summary>
     public async Task<PleasanterRecord?> ReadRecordAsync(
         PleasanterUser user,
@@ -134,7 +148,8 @@ public sealed class PleasanterDbClient(
         int pageSize,
         PleasanterTimeZone timeZone,
         CancellationToken cancellationToken,
-        PleasanterView? view = null)
+        PleasanterView? view = null,
+        int? savedViewId = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(user.TenantId);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(user.UserId);
@@ -165,11 +180,12 @@ public sealed class PleasanterDbClient(
 
         var fields = columns.Distinct(StringComparer.Ordinal).Select(ExtendedColumn.Parse).ToArray();
         var viewQuery = view is null ? null : new ViewQuery(dbms, table, view);
+        SavedView? savedView = null;
         await using var connection = createConnection();
         await connection.OpenAsync(cancellationToken);
         await using var command = connection.CreateCommand();
 
-        if (viewQuery is not null)
+        if (viewQuery is not null || savedViewId.HasValue)
         {
             await using var contextCommand = connection.CreateCommand();
             contextCommand.CommandText = query.ForViewContext(table);
@@ -183,13 +199,25 @@ public sealed class PleasanterDbClient(
             var department = context.IsDBNull(1) ? 0 : context.GetInt32(1);
             var groups = context.GetString(2);
             var mask = Convert.ToInt64(context.GetValue(3));
-            viewQuery.Authorize(settings, new(settings, user.UserId, department, groups, mask));
+            var userZone = context.GetString(5);
+            if (savedViewId is int viewId)
+            {
+                savedView = SavedView.Load(settings, table, viewId, user.UserId, department, groups, userZone);
+                if (savedView is null)
+                {
+                    return NotFound;
+                }
+                fields = savedView.Fields;
+                viewQuery = new(dbms, table, savedView.Query);
+            }
+            viewQuery!.Authorize(settings, new(settings, user.UserId, department, groups, mask), savedView?.Grid);
             var storageZone = storedTimeZone ?? databaseTimeZone ?? RecordTimeConverter.ResolveDatabaseZone(context.GetString(4));
             command.CommandText = query.ForView(table, fields, viewQuery);
             AddParameter(command, "@viewSettings", DbType.String, settings);
             AddParameter(command, "@viewDept", DbType.Int32, department);
             AddParameter(command, "@viewGroups", DbType.String, groups);
             AddParameter(command, "@viewMask", DbType.Int64, mask);
+            AddParameter(command, "@viewUserZone", DbType.String, userZone);
             foreach (var parameter in viewQuery.Parameters(storageZone))
             {
                 AddParameter(command, parameter.Name, parameter.Type, parameter.Value);
@@ -200,7 +228,8 @@ public sealed class PleasanterDbClient(
             command.CommandText = recordId.HasValue ? query.ForRecord(table, fields) : query.For(table, fields);
         }
 
-        var referencedFields = viewQuery is null ? fields : fields.Concat(viewQuery.ExtendedColumns).DistinctBy(field => field.Name).ToArray();
+        var referencedFields = viewQuery is null ? fields : fields.Concat(viewQuery.ExtendedColumns)
+            .SelectMany(field => field.StorageColumns()).DistinctBy(field => field.Name).ToArray();
         if (referencedFields.Length > 0)
         {
             var types = await GetColumnTypesAsync(connection, table, cancellationToken);
@@ -230,6 +259,7 @@ public sealed class PleasanterDbClient(
         RecordTimeConverter? timeConverter = null;
         ExtendedColumn.SiteColumns? siteColumns = null;
         ColumnReadAccess? access = null;
+        var gridRoles = RecordUser.All;
         var idColumn = table == PleasanterTable.Issues ? "IssueId" : "ResultId";
         var offsetPaging = offset.HasValue;
         while (await reader.ReadAsync(cancellationToken))
@@ -260,6 +290,10 @@ public sealed class PleasanterDbClient(
                 var settings = reader.GetString(6);
                 access = new(settings, user.UserId, reader.IsDBNull(7) ? 0 : reader.GetInt32(7),
                     reader.GetString(8), Convert.ToInt64(reader.GetValue(9)));
+                if (savedView is not null)
+                {
+                    gridRoles = access.GridRecordUsers(savedView.Grid);
+                }
                 if (access.HasRule(idColumn))
                 {
                     if (afterId != 0)
@@ -280,7 +314,7 @@ public sealed class PleasanterDbClient(
                 databaseTimeZone ?? RecordTimeConverter.ResolveDatabaseZone(reader.GetString(5)),
                 storedTimeZone,
                 timeZone == PleasanterTimeZone.User && !reader.IsDBNull(4) ? reader.GetString(4) : null);
-            records.Add(ProjectRecord(reader, idColumn, fields, siteColumns, timeConverter, access));
+            records.Add(ProjectRecord(reader, idColumn, fields, siteColumns, timeConverter, access, savedView?.Grid, gridRoles));
         }
 
         return new(records.AsReadOnly(), null);
@@ -288,18 +322,22 @@ public sealed class PleasanterDbClient(
 
     internal static PleasanterRecord ProjectRecord(
         DbDataReader reader, string idColumn, IReadOnlyList<ExtendedColumn> fields,
-        ExtendedColumn.SiteColumns? siteColumns, RecordTimeConverter times, ColumnReadAccess access)
+        ExtendedColumn.SiteColumns? siteColumns, RecordTimeConverter times, ColumnReadAccess access,
+        IReadOnlySet<string>? grid = null, RecordUser gridRoles = RecordUser.All)
     {
-        var recordUsers = (RecordUser)Convert.ToInt32(reader.GetValue(10));
+        var recordUsers = (RecordUser)Convert.ToInt32(reader.GetValue(10)) & gridRoles;
         var record = new PleasanterRecord(
-            access.Allows(idColumn, recordUsers) ? reader.GetInt64(0) : null,
-            access.Allows("Title", recordUsers) && !reader.IsDBNull(1) ? reader.GetString(1) : null,
-            access.Allows("CreatedTime", recordUsers) ? times.Convert(reader.GetDateTime(2)) : null,
-            access.Allows("UpdatedTime", recordUsers) ? times.Convert(reader.GetDateTime(3)) : null);
+            Visible(idColumn) ? reader.GetInt64(0) : null,
+            Visible("Title") && !reader.IsDBNull(1) ? reader.GetString(1) : null,
+            Visible("CreatedTime") ? times.Convert(reader.GetDateTime(2)) : null,
+            Visible("UpdatedTime") ? times.Convert(reader.GetDateTime(3)) : null);
         return siteColumns is null ? record : record with
         {
-            Fields = ExtendedColumn.ReadFields(reader, fields, siteColumns, times, access, recordUsers, firstOrdinal: 11)
+            Fields = ExtendedColumn.ReadFields(reader, fields, siteColumns, times, access, recordUsers,
+                firstOrdinal: 11, savedGrid: grid is not null)
         };
+
+        bool Visible(string column) => (grid is null || grid.Contains(column)) && access.Allows(column, recordUsers);
     }
 
     private async Task<Dictionary<string, string>> GetColumnTypesAsync(

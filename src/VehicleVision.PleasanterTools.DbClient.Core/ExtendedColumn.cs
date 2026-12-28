@@ -27,16 +27,31 @@ internal sealed partial class ExtendedColumn
             : throw new ArgumentException($"追加項目として指定できない列です: {name}", nameof(name));
     }
 
+    internal static ExtendedColumn ParseGridColumn(PleasanterTable table, string name) =>
+        name == "RemainingWorkValue" && table == PleasanterTable.Issues
+            ? new(name, "Num")
+            : ViewQuery.StandardKind(table, name) is { } kind ? new(name, kind) : Parse(name);
+
+    internal string SqlProjection => Name == "RemainingWorkValue"
+        ? "r.\"WorkValue\" * (1 - r.\"ProgressRate\" / 100.0) AS \"RemainingWorkValue\""
+        : $"r.\"{Name}\"";
+
+    internal IEnumerable<ExtendedColumn> StorageColumns() => Name == "RemainingWorkValue"
+        ? [new("WorkValue", "Num"), new("ProgressRate", "Num")]
+        : [this];
+
     [GeneratedRegex(@"\A(Class|Num|Date|Description|Check)(?:[A-Z]|(?!000)[0-9]{3}|[1-9][0-9]{3})\z")]
     private static partial Regex ColumnName();
 
     public bool MatchesType(string dataType) => kind switch
     {
-        "Class" or "Description" => dataType is "character varying" or "character" or "text"
+        "Class" or "Description" or "Text" => dataType is "character varying" or "character" or "text"
             or "varchar" or "nvarchar" or "char" or "nchar" or "ntext" or "tinytext" or "mediumtext" or "longtext",
         "Num" => dataType is "numeric" or "decimal" or "money" or "smallmoney",
         "Date" => dataType is "timestamp without time zone" or "datetime" or "datetime2" or "smalldatetime",
         "Check" => dataType is "boolean" or "bit" or "tinyint",
+        "Int" => dataType is "integer" or "int" or "smallint",
+        "Id" => dataType == "bigint",
         _ => false
     };
 
@@ -104,22 +119,24 @@ internal sealed partial class ExtendedColumn
 
     public static IReadOnlyDictionary<string, object?> ReadFields(
         DbDataReader reader, IReadOnlyList<ExtendedColumn> fields, SiteColumns settings, RecordTimeConverter times,
-        ColumnReadAccess access, RecordUser recordUsers, int firstOrdinal)
+        ColumnReadAccess access, RecordUser recordUsers, int firstOrdinal, bool savedGrid = false)
     {
         var values = new Dictionary<string, object?>(StringComparer.Ordinal);
         for (var index = 0; index < fields.Count; index++)
         {
             var field = fields[index];
-            if (settings.Enabled.Contains(field.Name) && access.Allows(field.Name, recordUsers))
+            if ((savedGrid || settings.Enabled.Contains(field.Name)) && access.Allows(field.Name, recordUsers)
+                && (field.Name != "RemainingWorkValue"
+                    || (access.Allows("WorkValue", recordUsers) && access.Allows("ProgressRate", recordUsers))))
             {
-                values.Add(field.Name, field.GetValue(reader, index + firstOrdinal, times, settings));
+                values.Add(field.Name, field.GetValue(reader, index + firstOrdinal, times, settings, savedGrid));
             }
         }
 
         return new ReadOnlyDictionary<string, object?>(values);
     }
 
-    private object? GetValue(DbDataReader reader, int ordinal, RecordTimeConverter times, SiteColumns settings)
+    private object? GetValue(DbDataReader reader, int ordinal, RecordTimeConverter times, SiteColumns settings, bool savedGrid)
     {
         if (reader.IsDBNull(ordinal))
         {
@@ -129,8 +146,11 @@ internal sealed partial class ExtendedColumn
         return kind switch
         {
             "Date" => times.Convert(reader.GetDateTime(ordinal)),
+            "Num" when savedGrid => reader.GetDecimal(ordinal),
             "Num" => settings.NumericSettings.GetValueOrDefault(Name).Round(reader.GetDecimal(ordinal)),
             "Check" => Convert.ToBoolean(reader.GetValue(ordinal)),
+            "Int" => Convert.ToInt32(reader.GetValue(ordinal)),
+            "Id" => reader.GetInt64(ordinal),
             _ => reader.GetString(ordinal)
         };
     }
