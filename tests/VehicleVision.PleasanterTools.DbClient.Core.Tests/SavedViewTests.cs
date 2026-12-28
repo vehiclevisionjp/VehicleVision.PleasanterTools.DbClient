@@ -3,6 +3,58 @@ namespace VehicleVision.PleasanterTools.DbClient.Core.Tests;
 public sealed class SavedViewTests
 {
     [Theory]
+    [InlineData(PleasanterDbms.PostgreSql, "ILIKE")]
+    [InlineData(PleasanterDbms.SqlServer, "LIKE")]
+    [InlineData(PleasanterDbms.MySql, "LIKE")]
+    public void リンクの保存値で絞り込み空欄も選択できる(PleasanterDbms dbms, string like)
+    {
+        const string settings = """
+            {"GridColumns":["ResultId","ClassA","ClassB"],
+             "Links":[{"ColumnName":"ClassA","SiteId":9003}],
+             "Columns":[{"ColumnName":"ClassB","MultipleSelections":true,"ChoicesText":"[{\"SiteId\":9003}]"}],
+             "Views":[{"Id":1,"ColumnFilterHash":{"ClassA":["42","\t"],"ClassB":["42","\t"]}}]}
+            """;
+        var saved = Assert.IsType<SavedView>(SavedView.Load(settings, PleasanterTable.Results, 1, 202, 0, "[]", "UTC"));
+        var view = new ViewQuery(dbms, PleasanterTable.Results, saved.Query);
+        view.Authorize(settings, new(settings, 202, 0, "[]", 1), saved.Grid);
+
+        Assert.Equal(new[] { "ClassA", "ClassB" }, saved.Fields.Select(column => column.Name));
+        Assert.Contains("""r."ClassA" = @viewFilter0""", view.FilterSql);
+        Assert.Contains($"""r."ClassB" {like} @viewFilter2""", view.FilterSql);
+        Assert.Contains("""COALESCE(r."ClassB", '') IN ('', '[]')""", view.FilterSql);
+        Assert.Collection(view.Parameters(TimeZoneInfo.Utc),
+            parameter => Assert.Equal("42", parameter.Value),
+            parameter => Assert.Equal("%\"42\"%", parameter.Value));
+    }
+
+    [Fact]
+    public void 複数リンクの完全一致はIDの順序を含む保存値を使う()
+    {
+        const string settings = """
+            {"GridColumns":["ResultId"],"EditorColumns":["ClassA"],
+             "Columns":[{"ColumnName":"ClassA","MultipleSelections":true,"ChoicesText":"[[9003]]"}],
+             "Views":[{"Id":1,"ColumnFilterHash":{"ClassA":["42","13"]},"ColumnFilterSearchTypes":{"ClassA":2}}]}
+            """;
+        var saved = Assert.IsType<SavedView>(SavedView.Load(settings, PleasanterTable.Results, 1, 202, 0, "[]", "UTC"));
+        var view = new ViewQuery(PleasanterDbms.PostgreSql, PleasanterTable.Results, saved.Query);
+        view.Authorize(settings, new(settings, 202, 0, "[]", 1), saved.Grid);
+
+        Assert.Contains("""r."ClassA" = @viewFilter0""", view.FilterSql);
+        Assert.Equal("""["42","13"]""", Assert.Single(view.Parameters(TimeZoneInfo.Utc)).Value);
+    }
+
+    [Fact]
+    public void リンクのタイトル順を保存されたID順に置き換えない()
+    {
+        const string settings = """
+            {"GridColumns":["ResultId","ClassA"],"Links":[{"ColumnName":"ClassA","SiteId":9003}],
+             "Views":[{"Id":1,"ColumnSorterHash":{"ClassA":"asc"}}]}
+            """;
+
+        Assert.Throws<NotSupportedException>(() => SavedView.Load(settings, PleasanterTable.Results, 1, 202, 0, "[]", "UTC"));
+    }
+
+    [Theory]
     [InlineData(12, 0, "[]", true)]
     [InlineData(21, 7, "[]", true)]
     [InlineData(21, 0, "[5]", true)]

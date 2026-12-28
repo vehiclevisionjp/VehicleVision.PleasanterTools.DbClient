@@ -10,6 +10,7 @@ public sealed record PleasanterView
     public IReadOnlyList<PleasanterColumnFilter> Filters { get; init; } = [];
     public IReadOnlyList<PleasanterSort> Sorts { get; init; } = [];
     internal SavedSearch? Search { get; init; }
+    internal IReadOnlyDictionary<string, bool>? LinkColumns { get; init; }
 }
 
 /// <summary>同じ列に対し、いずれかの値条件に一致するレコードを取得する。</summary>
@@ -17,8 +18,13 @@ public sealed record PleasanterColumnFilter(string Column, IReadOnlyList<Pleasan
 
 public enum PleasanterFilterOperator { Equal, StartsWith, Contains, AtLeast, AtMost, Between }
 
+internal enum LinkBlankMatch { None, EmptyString, EmptySelection }
+
 /// <summary>Between の Value と UpperValue は範囲の両端を含む。</summary>
-public sealed record PleasanterFilterValue(PleasanterFilterOperator Operator, object Value, object? UpperValue = null);
+public sealed record PleasanterFilterValue(PleasanterFilterOperator Operator, object Value, object? UpperValue = null)
+{
+    internal LinkBlankMatch LinkBlank { get; init; }
+}
 
 public sealed record PleasanterSort(string Column, bool Descending = false);
 
@@ -32,6 +38,7 @@ internal sealed class ViewQuery
     private readonly HashSet<string> nullableNumbers = new(StringComparer.Ordinal);
     private readonly string id;
     private readonly SavedSearch? search;
+    private readonly IReadOnlyDictionary<string, bool>? linkColumns;
     private SavedSearch.SearchPlan? searchPlan;
     private AttachmentSearch? attachmentSearch;
 
@@ -43,6 +50,7 @@ internal sealed class ViewQuery
     {
         this.dbms = dbms;
         search = view.Search;
+        linkColumns = view.LinkColumns;
         searchPlan = search?.Compile(dbms);
         id = table == PleasanterTable.Issues ? "IssueId" : "ResultId";
         filters = view.Filters.Select(filter => filter with { AnyOf = filter.AnyOf.ToArray() }).ToArray();
@@ -120,7 +128,7 @@ internal sealed class ViewQuery
             throw new ArgumentException("フィルタまたは並び順に利用できない項目が指定されました。", "view");
         }
 
-        // リンク値の表示名や複数選択の要素は、単独の列値と異なる。
+        // 保存済みビューでは解析済みのリンク条件を使う。
         using var document = JsonDocument.Parse(settings);
         if (search?.SearchesTitle == true && searchPlan is { Values.Length: > 0 })
         {
@@ -154,7 +162,8 @@ internal sealed class ViewQuery
                 {
                     continue;
                 }
-                if (links || ReadProperty(definition, "MultipleSelections").ValueKind == JsonValueKind.True)
+                if (linkColumns?.ContainsKey(name.GetString()!) != true
+                    && (links || ReadProperty(definition, "MultipleSelections").ValueKind == JsonValueKind.True))
                 {
                     throw new ArgumentException("リンク項目と複数選択項目は、この一覧条件に指定できません。", "view");
                 }
@@ -187,6 +196,10 @@ internal sealed class ViewQuery
         for (var index = 0; index < conditions.Count; index++)
         {
             var (kind, condition) = conditions[index];
+            if (condition.LinkBlank != LinkBlankMatch.None)
+            {
+                continue;
+            }
             var (name, type, value) = Parameter($"@viewFilter{index}", kind, condition.Value, storedZone);
             if (condition.Operator is PleasanterFilterOperator.StartsWith or PleasanterFilterOperator.Contains)
             {
@@ -212,6 +225,12 @@ internal sealed class ViewQuery
     private string FilterExpression(string column, PleasanterFilterValue condition, int index)
     {
         var field = $"r.\"{column}\"";
+        if (condition.LinkBlank != LinkBlankMatch.None)
+        {
+            return condition.LinkBlank == LinkBlankMatch.EmptySelection
+                ? $"(COALESCE({field}, '') IN ('', '[]'))"
+                : $"(COALESCE({field}, '') = '')";
+        }
         var parameter = $"@viewFilter{index}";
         var expression = condition.Operator switch
         {
