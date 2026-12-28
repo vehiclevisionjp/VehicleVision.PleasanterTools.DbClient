@@ -19,9 +19,9 @@ internal sealed class ReadQuery
         };
         schema ??= defaultSchema;
         if (schema is not null && (schema.Length == 0 || schema.Length > 63
-            || schema.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '_')))
+            || schema.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('_' or '.'))))
         {
-            throw new ArgumentException("スキーマ名には英数字とアンダースコアを指定してください。", nameof(schema));
+            throw new ArgumentException("スキーマ名には英数字、アンダースコア、ドットを指定してください。", nameof(schema));
         }
 
         Schema = schema;
