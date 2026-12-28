@@ -42,22 +42,28 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
             : Array(configuredColumns).Select(item => item.GetString() ?? throw new JsonException("一覧項目名が空です。")).ToArray();
         var id = table == PleasanterTable.Issues ? "IssueId" : "ResultId";
         var projected = grid.ToHashSet(StringComparer.Ordinal);
+        var links = ReadLinks(root);
         var fields = grid.Distinct(StringComparer.Ordinal)
             .Where(name => name != id && name is not ("Title" or "CreatedTime" or "UpdatedTime"))
-            .Select(name => ExtendedColumn.ParseGridColumn(table, name)).ToArray();
-        ValidateGrid(root, projected);
+            .Select(name => ExtendedColumn.ParseGridColumn(table, name, links.ContainsKey(name))).ToArray();
+        ValidateGrid(root, projected, links);
 
         var searchTypes = Property(view, "ColumnFilterSearchTypes");
         var relativeDates = new RelativeDates(userZone, now ?? DateTimeOffset.UtcNow, minimumTimeMilliseconds);
         var filters = Object(Property(view, "ColumnFilterHash"))
             .Where(filter => HasValue(filter.Value))
-            .Select(filter => ReadFilter(root, table, filter, searchTypes, relativeDates))
+            .Select(filter => ReadFilter(root, table, filter, searchTypes, relativeDates, links))
+            .OfType<PleasanterColumnFilter>()
             .ToArray();
         var sorts = Object(Property(view, "ColumnSorterHash"))
             .Select(sort => ReadSort(sort))
             .OfType<PleasanterSort>()
             .ToArray();
-        return new(new() { Filters = filters, Sorts = sorts, Search = ReadSearch(root, view) }, projected, fields);
+        if (sorts.Any(sort => links.ContainsKey(sort.Column)))
+        {
+            throw new NotSupportedException("リンク先のタイトルによる並び替えには対応していません。");
+        }
+        return new(new() { Filters = filters, Sorts = sorts, Search = ReadSearch(root, view), LinkColumns = links }, projected, fields);
     }
 
     private static SavedSearch? ReadSearch(JsonElement site, JsonElement view)
@@ -98,15 +104,63 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
         ? ["IssueId", "StartTime", "CompletionTime", "WorkValue", "ProgressRate", "RemainingWorkValue", "Status", "Manager", "Owner"]
         : ["ResultId", "Status", "Manager", "Owner"];
 
-    private static void ValidateGrid(JsonElement settings, HashSet<string> grid)
+    private static IReadOnlyDictionary<string, bool> ReadLinks(JsonElement settings)
     {
-        if (Array(Property(settings, "Links")).Any(link => Property(link, "ColumnName").ValueKind == JsonValueKind.String
-                && grid.Contains(Property(link, "ColumnName").GetString()!))
-            || Array(Property(settings, "Columns")).Any(column => Property(column, "ColumnName").ValueKind == JsonValueKind.String
-                && grid.Contains(Property(column, "ColumnName").GetString()!)
+        var links = Array(Property(settings, "Links"))
+            .Where(link => IsSiteId(Property(link, "SiteId")))
+            .Select(link => Property(link, "ColumnName"))
+            .Where(name => name.ValueKind == JsonValueKind.String)
+            .Select(name => name.GetString()!)
+            .ToHashSet(StringComparer.Ordinal);
+        foreach (var column in Array(Property(settings, "Columns")))
+        {
+            if (Property(column, "ColumnName") is { ValueKind: JsonValueKind.String } name
+                && Property(column, "ChoicesText") is { ValueKind: JsonValueKind.String } choices
+                && HasLinkedChoices(choices.GetString()!))
+            {
+                links.Add(name.GetString()!);
+            }
+        }
+        return links.Where(name => name.StartsWith("Class", StringComparison.Ordinal))
+            .ToDictionary(name => name, name => Property(Column(settings, name), "MultipleSelections").ValueKind == JsonValueKind.True,
+                StringComparer.Ordinal);
+    }
+
+    private static bool HasLinkedChoices(string choices)
+    {
+        var text = choices.AsSpan().TrimStart();
+        if (text.IsEmpty)
+        {
+            return false;
+        }
+        if (text[0] == '[' && text[1..].TrimStart().StartsWith("{", StringComparison.Ordinal))
+        {
+            try
+            {
+                using var json = JsonDocument.Parse(choices);
+                return Array(json.RootElement).Any(link => IsSiteId(Property(link, "SiteId")));
+            }
+            catch (JsonException)
+            {
+                return false;
+            }
+        }
+        return choices.Split('\n', StringSplitOptions.TrimEntries).Any(line => line.Length >= 5
+            && line.StartsWith("[[", StringComparison.Ordinal) && line.EndsWith("]]", StringComparison.Ordinal)
+            && long.TryParse(line[2..^2].Split(',', 2)[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var id)
+            && id > 0);
+    }
+
+    private static bool IsSiteId(JsonElement value) => value.ValueKind == JsonValueKind.Number
+        && value.TryGetInt64(out var id) && id > 0;
+
+    private static void ValidateGrid(JsonElement settings, HashSet<string> grid, IReadOnlyDictionary<string, bool> links)
+    {
+        if (Array(Property(settings, "Columns")).Any(column => Property(column, "ColumnName") is { ValueKind: JsonValueKind.String } name
+                && grid.Contains(name.GetString()!) && !links.ContainsKey(name.GetString()!)
                 && Property(column, "MultipleSelections").ValueKind == JsonValueKind.True))
         {
-            throw new NotSupportedException("リンク項目と複数選択項目を含む保存済みビューには対応していません。");
+            throw new NotSupportedException("リンク以外の複数選択項目を含む保存済みビューには対応していません。");
         }
     }
 
@@ -118,13 +172,15 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
         _ => throw new NotSupportedException("保存済みビューの並び順を解釈できません。")
     };
 
-    private static PleasanterColumnFilter ReadFilter(
-        JsonElement settings, PleasanterTable table, JsonProperty filter, JsonElement searchTypes, RelativeDates relativeDates)
+    private static PleasanterColumnFilter? ReadFilter(
+        JsonElement settings, PleasanterTable table, JsonProperty filter, JsonElement searchTypes, RelativeDates relativeDates,
+        IReadOnlyDictionary<string, bool> links)
     {
         var kind = ViewQuery.StandardKind(table, filter.Name) ?? ExtendedColumn.Parse(filter.Name).Kind;
         var text = kind is "Text" or "Class" or "Description";
+        var isLink = links.TryGetValue(filter.Name, out var multipleLink);
         var (textOperator, multiple) = text
-            ? TextMode(settings, searchTypes, filter.Name)
+            ? TextMode(settings, searchTypes, filter.Name, isLink, multipleLink)
             : (PleasanterFilterOperator.Equal, kind != "Check");
         using var list = multiple && filter.Value.ValueKind == JsonValueKind.String
             && filter.Value.GetString()!.TrimStart().StartsWith('[')
@@ -134,19 +190,25 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
         var values = multiple && source.ValueKind == JsonValueKind.Array ? Array(source).Select(ValueText) : [ValueText(source)];
         var shiftCompletionDate = filter.Name == "CompletionTime"
             && Property(Column(settings, filter.Name), "EditorFormat").ToString() is not ("Ymdhm" or "Ymdhms");
-        var conditions = values.Select(value => ReadCondition(kind, value, textOperator, relativeDates, shiftCompletionDate)).ToArray();
+        var conditions = isLink
+            ? ReadLinkConditions(values.ToArray(), textOperator, multipleLink)
+            : values.Select(value => ReadCondition(kind, value, textOperator, relativeDates, shiftCompletionDate)).ToArray();
         if (conditions.Length == 0)
         {
+            if (isLink)
+            {
+                return null;
+            }
             throw new NotSupportedException("保存済みビューに空の列条件が含まれています。");
         }
         return new(filter.Name, conditions);
     }
 
     private static (PleasanterFilterOperator Operator, bool Multiple) TextMode(
-        JsonElement settings, JsonElement searchTypes, string name)
+        JsonElement settings, JsonElement searchTypes, string name, bool isLink, bool multipleLink)
     {
         var column = Column(settings, name);
-        var hasChoices = HasValue(Property(column, "ChoicesText"));
+        var hasChoices = isLink || HasValue(Property(column, "ChoicesText"));
         var mode = Property(searchTypes, name);
         if (mode.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
         {
@@ -154,7 +216,9 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
         }
         if (mode.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
         {
-            return hasChoices ? (PleasanterFilterOperator.Equal, true) : (PleasanterFilterOperator.Contains, false);
+            return hasChoices && !multipleLink
+                ? (PleasanterFilterOperator.Equal, true)
+                : (PleasanterFilterOperator.Contains, multipleLink);
         }
         return mode.ToString().ToLowerInvariant() switch
         {
@@ -166,6 +230,28 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
             "13" or "forwardmatchmultiple" => (PleasanterFilterOperator.StartsWith, true),
             _ => throw new NotSupportedException("保存済みビューの文字列検索タイプを解釈できません。")
         };
+    }
+
+    private static PleasanterFilterValue[] ReadLinkConditions(
+        string[] values, PleasanterFilterOperator mode, bool multiple)
+    {
+        var blank = new PleasanterFilterValue(PleasanterFilterOperator.Equal, "\t")
+        {
+            LinkBlank = multiple ? LinkBlankMatch.EmptySelection : LinkBlankMatch.EmptyString
+        };
+        if (!multiple || mode == PleasanterFilterOperator.Contains)
+        {
+            return values.Select(value => value == "\t" ? blank
+                : new(mode, multiple ? JsonSerializer.Serialize(value) : value)).ToArray();
+        }
+        if (values.Length == 1 && values[0] == "\t" || values.Length == 0 && mode == PleasanterFilterOperator.Equal)
+        {
+            return [blank];
+        }
+        var stored = JsonSerializer.Serialize(values);
+        return mode == PleasanterFilterOperator.StartsWith
+            ? [new(mode, stored[..^1]), blank with { LinkBlank = LinkBlankMatch.EmptyString }]
+            : [new(mode, stored)];
     }
 
     private static JsonElement Column(JsonElement settings, string name) => Array(Property(settings, "Columns"))
