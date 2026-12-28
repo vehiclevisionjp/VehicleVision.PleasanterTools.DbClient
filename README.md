@@ -1,67 +1,41 @@
-# VehicleVision.PleasanterTools.Template
+# PleasanterTools DB Client
 
-Pleasanter 向けツールを作るときの、社内用テンプレートリポジトリです。標準 Web API を叩く別アプリとして、C#／.NET 10 で作ります。
+Pleasanter の期限付きテーブル（`Issues`）と記録テーブル（`Results`）から、ログイン済み利用者に読取り権限があるレコードの ID、タイトル、作成日時、更新日時を取得する .NET 10 ライブラリです。PostgreSQL と SQL Server に対応します。
 
-## 含まれるもの
+```csharp
+using VehicleVision.PleasanterTools.DbClient;
 
-- Pleasanter API クライアントは NuGet の `VehicleVision.PleasanterTools.DotNetClient` を使い、安全な `HttpClient` の組み方（`src/VehicleVision.PleasanterTools.Template.Core`）を示す
-- 接続確認の CLI（`src/VehicleVision.PleasanterTools.Template.Cli`）
-- 単体テスト（`tests/`）
-- AI の事実確認用に Pleasanter 本体ソースを必要時だけ取得する仕組み（本体は Git 管理外）
-- CI、CodeQL、依存の脆弱性検査、リリース（`.github/workflows/`）
-- AI エージェント向けの共通指示（`.github/copilot-instructions.md`、`AGENTS.md`、`CLAUDE.md`）
+// サーバーの起動時に作成して共有。例では PostgreSQL の読み取り専用接続を使用する。
+var client = new PleasanterDbClient(
+    PleasanterDbms.PostgreSql,
+    () => readOnlyDataSource.CreateConnection(),
+    [new PleasanterSite(tenantId, siteId, PleasanterTable.Results)]);
 
-## 使い方
-
-接続確認の CLI を動かすには、接続先を環境変数で渡します。
-
-```bash
-export VVPT_PLEASANTER_BASE_URL=https://pleasanter.example.com
-export VVPT_PLEASANTER_API_KEY=...
-dotnet run --project src/VehicleVision.PleasanterTools.Template.Cli -- check
+// リクエスト処理では、接続先の SessionLink などが検証した本人の ID を使う。
+var page = await client.ReadPageAsync(
+    new PleasanterUser(verifiedTenantId, verifiedUserId),
+    siteId, afterId: 0, pageSize: 100, cancellationToken: cancellationToken);
 ```
 
-| 環境変数 | 内容 |
-| --- | --- |
-| `VVPT_PLEASANTER_BASE_URL` | 接続先の URL（必須。`http` はループバックだけ） |
-| `VVPT_PLEASANTER_API_KEY` | API キー。`_API_KEY_FILE` とどちらか片方が必須 |
-| `VVPT_PLEASANTER_API_KEY_FILE` | API キーを書いたファイルのパス（前後の空白・改行は除く） |
-| `VVPT_PLEASANTER_ALLOW_INSECURE_HTTP` | `true` でループバック以外の `http` を許す |
-| `VVPT_PLEASANTER_SERVER_VERSION` | 接続先の版（任意） |
+SQL Server では `PleasanterDbms.SqlServer` と、プールが有効な未接続の `SqlConnection` を返す関数を渡します。スキーマの既定値は PostgreSQL が `public`、SQL Server が `dbo` です。SQL Server では互換性レベル 130 以上と `READ_COMMITTED_SNAPSHOT` が必要です。
 
-| コマンド・オプション | 内容 |
-| --- | --- |
-| `check` | 接続を確認する |
-| `completion <powershell\|bash\|zsh>` | タブ補完のスクリプトを出力する |
-| `--json` | 結果を JSON 1 つで標準出力へ出す |
-| `--help`・`--version` | 使い方・版を出す |
+## 日時のタイムゾーン
 
-成功は標準出力の `[OK]`、失敗は標準エラーの `[ERROR]` で示します。
-終了コードは 0（成功）、1（接続できないなどの失敗）、2（引数や環境変数の誤り）、130（中断）です。
+`CreatedTime` と `UpdatedTime` は UTC オフセット付きの `DateTimeOffset` です。`ReadPageAsync` の既定値 `PleasanterTimeZone.User` では `Users.TimeZone` を使い、未設定の利用者には DB のゾーンを使います。DB のゾーンで返すには `timeZone: PleasanterTimeZone.Database` を指定します。
 
-### 互換性のない変更（次のリリース）
+PostgreSQL は接続セッションの `TimeZone`、SQL Server 2022 以降は `CURRENT_TIMEZONE_ID()` から取得します。旧バージョンの SQL Server では、クライアント作成時に `databaseTimeZone` を指定してください。保存された日時にオフセットがないため、通常は DB のゾーンを変換元に使います。過去の移行や書き込み側の設定により別のゾーンで保存されている場合は `storedTimeZone` を指定してください。
 
-- 接続確認の結果は `Connected.`・`Connection failed.` から `[OK] Connected.`・`[ERROR] Connection failed.` に変わりました。
-  失敗の行は標準エラーへ出ます
-- 環境変数や引数の誤りを示す文言は、`[ERROR]` で始まる英語に変わりました
-- 環境変数は次の新しい名前だけを読みます。旧名は読みません（エラーにもしません）
+日付ごとの夏時間を反映します。保存元で秋の時計の巻き戻しにより時刻が重複する場合は標準時として解釈し、春の繰り上げで欠けた時刻や解決できないゾーン ID はエラーになります。
 
-| 旧名 | 新名 |
-| --- | --- |
-| `PLEASANTER_BASE_URL` | `VVPT_PLEASANTER_BASE_URL` |
-| `PLEASANTER_API_KEY` | `VVPT_PLEASANTER_API_KEY` |
-| `PLEASANTER_SERVER_VERSION` | `VVPT_PLEASANTER_SERVER_VERSION` |
-| `PLEASANTER_ALLOW_INSECURE_HTTP` | `VVPT_PLEASANTER_ALLOW_INSECURE_HTTP` |
+## 権限の適用範囲
 
-新しいツールの作り方は [開発ガイド](_documents/開発ガイド.md) を参照してください。
+- 呼び出し側で、本人確認済みセッションから接続先 DB に対応する `TenantId` と `UserId` を取得します。HTTP リクエストなどから受け取った ID は本人の証明になりません。DB の接続情報と許可サイト一覧はサーバーで保持します。
+- 毎回 DB で利用者のテナント・無効・ロックアウトを確認します。有効な組織・グループ、利用者本人、全利用者に付与されたサイトまたはレコードの読取り権限を評価します。サイト権限は継承元を参照します。管理者特権だけで得られる閲覧や匿名公開は対象外です。
+- 項目の読取り制御、サイト統合、サイト固有のサーバースクリプトが設定されたサイトからは結果を返しません。拡張 SQL・拡張サーバースクリプト・独自ビューなどで閲覧範囲を決めているサイトには Pleasanter API を使ってください。直結を許可するサイトでは、これらの仕組みを含めて運用側で確認してください。
+- DB ロールには参照に必要な権限だけを付与してください。対象は `Users`、`Depts`、`Groups`、`GroupMembers`、`Sites`、`Permissions` と、利用する `Issues` または `Results` の参照列です。接続はアンビエントトランザクションの外で開きます。
 
-## ライセンス
+## ページ取得
 
-既定は **AGPL-3.0-or-later と商用ライセンスのデュアルライセンス**です。詳細は [ライセンスについて](LICENSING.md) を参照してください。
+権限の確認とデータ取得を単一の SELECT で行います。次ページには `NextAfterId` を `afterId` として渡してください。権限はページごとに評価します。件数の事前集計を省き、設定したページサイズより 1 件だけ多く取得して次ページの有無を判定します。本番データでの応答時間は、DB との通信距離、対象レコード数、実行計画に依存します。
 
-| | ライセンス | 想定する利用 |
-| --- | --- | --- |
-| A | [GNU AGPL v3 以降](LICENSE) | オープンソースとして利用・改変・再配布する場合 |
-| B | [株式会社ピー・エム・シー ITソリューション事業部の商用ライセンス](LICENSE-COMMERCIAL.md) | AGPL の義務を負わずに利用したい場合（個別契約） |
-
-この雛形から作るリポジトリも、この提供条件で始まります。作るときの確認事項は [ライセンス](_documents/ライセンス.md) を参照してください。依存のライセンスは [NOTICE](NOTICE) にあります。
+参照（2026-12-28） [Pleasanter のアクセス制御](https://pleasanter.org/ja/manual/users-guide/access-control/access-controls/) · [SQL Server のスナップショット設定](https://learn.microsoft.com/en-us/sql/t-sql/statements/alter-database-transact-sql-set-options) · [SQL Server の CURRENT_TIMEZONE_ID](https://learn.microsoft.com/en-us/sql/t-sql/functions/current-timezone-id-transact-sql) · [PostgreSQL のタイムゾーン設定](https://www.postgresql.org/docs/current/runtime-config-client.html)

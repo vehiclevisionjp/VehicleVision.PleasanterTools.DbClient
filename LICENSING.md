@@ -1,9 +1,11 @@
 # ライセンスについて（デュアルライセンス）
 
-<!-- license:begin release=none -->
+<!-- license:begin release=unreleased -->
+> 本ソフトウェアは未リリースです。
+> 最初のリリースは、この提供条件（デュアルライセンス）で出します。
 <!-- license:end release -->
 
-対象ソフトウェアは **VehicleVision.PleasanterTools.Template**
+対象ソフトウェアは **VehicleVision.PleasanterTools.DbClient**
 
 Copyright (C) PMC Co., Ltd. IT Solution Div.
 
@@ -29,8 +31,10 @@ SPDX 表記： `AGPL-3.0-or-later OR LicenseRef-PMC-Commercial`
   その利用者に対して改変版のソースコードを提供する義務**が生じます
 - 本ソフトウェアと結合した著作物を配布する場合、その全体を AGPL で提供する必要があります
 
-<!-- license:begin usage=console -->
-本ソフトウェアはコンソールアプリで、利用者が自分の環境で実行します。
+<!-- license:begin usage=library -->
+**本ソフトウェアは、各アプリケーションへ組み込んで使う共通部品（ライブラリ）です。
+組み込んだアプリケーションをネットワーク越しにサービスとして提供する場合は、
+その全体が AGPL の対象になり得る**点に注意してください。
 <!-- license:end usage -->
 
 組織の内部での利用や受託での提供など、義務の有無が分かりにくい場面は確認してください。
@@ -50,15 +54,16 @@ AGPL の義務（ソースコード開示・コピーレフト）を負わずに
 
 ## Pleasanter との関係（デュアルライセンスの前提）
 
-<!-- license:begin independence=app -->
+<!-- license:begin independence=library -->
 本ソフトウェアは Pleasanter（株式会社インプリム, AGPL v3）の
-**独立した別アプリケーション**です。
+**独立した別のソフトウェア**です。
 <!-- license:end independence -->
 
 - 本体のソースコードを **複製・改変・リンク・プロジェクト参照していません**。Pleasanter のアセンブリも参照しません
 - Pleasanter の派生著作物ではありません
-  <!-- license:begin connection=api-only -->
-- Pleasanter とは **標準 Web API 越しにのみ通信**します。DB へ直接接続しません
+  <!-- license:begin connection=db-read -->
+- Pleasanter の DB へ **読み取り専用で接続**します。書き込みはしません。
+  Pleasanter のコードは読み込まず、DB のスキーマ（テーブルと列）を事実として参照するだけです
   <!-- license:end connection -->
   <!-- license:begin reference=on -->
 - [`_reference/Implem.Pleasanter`](_reference/README.md) は**事実確認のための参照専用**で、
@@ -92,34 +97,10 @@ AGPL の義務（ソースコード開示・コピーレフト）を負わずに
 <!-- license:begin sni=off -->
 <!-- license:end sni -->
 
-<!-- license:begin core=on -->
-### 例外: 当社の共通部品 Core（AGPL／商用のデュアルライセンス）
-
-本ソフトウェアは、当社の共通部品 Core（`VehicleVision.PleasanterTools.Core.*` の NuGet パッケージ）を利用します。
-Core は寛容ライセンスではなく、**AGPL-3.0-or-later と商用ライセンスのデュアルライセンス**で提供されます。
-著作権者は本ソフトウェアと同じ、当社です。
-
-- **A（AGPL）を選ぶ場合**: Core も AGPL で利用します
-- **B（商用）を選ぶ場合**: 本ソフトウェアの商用ライセンスは、本ソフトウェアに組み込まれた Core を含みます。
-  Core を単体で利用する場合と、VehicleVision.PleasanterTools 以外へ組み込む場合は、個別に契約します
-
-Core の条件は、次を参照してください。
-[Core の LICENSING.md](https://github.com/vehiclevisionjp/VehicleVision.PleasanterTools.Core/blob/develop/LICENSING.md)
+<!-- license:begin core=off -->
 <!-- license:end core -->
 
-<!-- license:begin dotnetclient=on -->
-### 例外: 当社の共通部品 DotNetClient（LGPL／AGPL／商用のトリプルライセンス）
-
-本ソフトウェアは、当社の共通部品 DotNetClient（`VehicleVision.PleasanterTools.DotNetClient` の NuGet パッケージ）を利用します。
-DotNetClient は寛容ライセンスではなく、**LGPL-3.0-or-later・AGPL-3.0-or-later・商用ライセンスの 3 層**で提供されます。
-著作権者は本ソフトウェアと同じ、当社です。
-
-- **A（AGPL）を選ぶ場合**: DotNetClient も AGPL で利用します
-- **B（商用）を選ぶ場合**: 本ソフトウェアの商用ライセンスは、本ソフトウェアに組み込まれた DotNetClient を含みます。
-  DotNetClient を単体で利用する場合と、VehicleVision.PleasanterTools 以外へ組み込む場合は、DotNetClient の条件によります
-
-DotNetClient の条件は、次を参照してください。
-[DotNetClient の LICENSING.md](https://github.com/vehiclevisionjp/VehicleVision.PleasanterTools.DotNetClient/blob/develop/LICENSING.md)
+<!-- license:begin dotnetclient=off -->
 <!-- license:end dotnetclient -->
 
 <!-- license:begin sessionlink=off -->

@@ -26,7 +26,7 @@
 
 ## プロジェクト
 
-Pleasanter 向けツールのテンプレート。C#／.NET 10 で、標準 Web API を叩く別アプリとして作る。`src/*.Core` が NuGet の DotNetClient（Pleasanter API クライアント）の組み方、`src/*.Cli` が接続確認の CLI。新しいツールは [開発ガイド](../_documents/開発ガイド.md) の手順でこのテンプレートから作る。現状と未決定事項は [アーキテクチャ方針](../_documents/アーキテクチャ方針.md) を確認する。
+Pleasanter の閲覧権限を適用する読み取り専用 .NET 10 ライブラリ。PostgreSQL と SQL Server の既存テーブルを参照する。対応範囲と認証の前提は [アーキテクチャ方針](../_documents/アーキテクチャ方針.md) を確認する。
 
 ## 作業の進め方
 
