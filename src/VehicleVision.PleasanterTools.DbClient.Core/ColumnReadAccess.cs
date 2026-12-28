@@ -28,7 +28,8 @@ internal enum RecordUser
     Manager = 1,
     Owner = 2,
     Creator = 4,
-    Updator = 8
+    Updator = 8,
+    All = Manager | Owner | Creator | Updator
 }
 
 internal sealed class ColumnReadAccess
@@ -84,6 +85,29 @@ internal sealed class ColumnReadAccess
     }
 
     public bool HasRule(string column) => rules.ContainsKey(column);
+
+    public RecordUser GridRecordUsers(IReadOnlySet<string> grid)
+    {
+        // 標準 API の一覧では作成者と更新者が常に取得候補となる。
+        var roles = RecordUser.None;
+        if (grid.Contains("Manager") && Allows("Manager", RecordUser.All))
+        {
+            roles |= RecordUser.Manager;
+        }
+        if (grid.Contains("Owner") && Allows("Owner", RecordUser.All))
+        {
+            roles |= RecordUser.Owner;
+        }
+        if (Allows("Creator", RecordUser.All))
+        {
+            roles |= RecordUser.Creator;
+        }
+        if (Allows("Updator", RecordUser.All))
+        {
+            roles |= RecordUser.Updator;
+        }
+        return roles;
+    }
 
     public bool Allows(string column, RecordUser recordUsers)
     {
