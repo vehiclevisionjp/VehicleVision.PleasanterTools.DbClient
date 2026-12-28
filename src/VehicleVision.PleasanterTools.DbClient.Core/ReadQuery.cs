@@ -39,7 +39,7 @@ internal sealed class ReadQuery
             _ => throw new ArgumentOutOfRangeException(nameof(table))
         };
         var projection = fields is { Count: > 0 }
-            ? ", t.\"SiteSettings\", " + string.Join(", ", fields.Select(field => $"r.\"{field.Name}\""))
+            ? ", " + string.Join(", ", fields.Select(field => $"r.\"{field.Name}\""))
             : "";
         var sql = template.Replace("/*FIELDS*/", projection, StringComparison.Ordinal);
         return mysql ? sql.Replace('"', '`') : sql;
@@ -65,7 +65,7 @@ internal sealed class ReadQuery
             PleasanterDbms.SqlServer => "CURRENT_TIMEZONE_ID()",
             _ => "CASE WHEN @@session.time_zone = 'SYSTEM' AND @@system_time_zone IN ('UTC', 'GMT') THEN 'UTC' ELSE @@session.time_zone END",
         };
-        const string restrictedSettings = "'readcolumnaccesscontrols', 'serverscripts', 'integratedsites'";
+        const string restrictedSettings = "'serverscripts', 'integratedsites'";
         var supportedSite = pg ? $$"""
             json_typeof(CAST(s."SiteSettings" AS json)) = 'object'
             AND NOT EXISTS (
@@ -102,6 +102,24 @@ internal sealed class ReadQuery
                   )
             )
             """;
+        var groups = dbms switch
+        {
+            PleasanterDbms.PostgreSql => """COALESCE(CAST(JSON_AGG(m."GroupId") AS text), '[]')""",
+            PleasanterDbms.SqlServer => """CONCAT('[', STRING_AGG(CONVERT(varchar(max), m."GroupId"), ','), ']')""",
+            _ => """COALESCE(CAST(JSON_ARRAYAGG(m."GroupId") AS CHAR), '[]')"""
+        };
+        var sitePermissions = sqlServer
+            ? string.Join(" | ", Enum.GetValues<SitePermission>()
+                .Where(permission => permission != SitePermission.NotSet)
+                .Select(permission => $"""COALESCE(MAX(a."PermissionType" & CAST({(long)permission} AS bigint)), 0)"""))
+            : """COALESCE(BIT_OR(a."PermissionType"), 0)""";
+        var lockedPermissions = (long)(SitePermission.Read | SitePermission.Export | SitePermission.SendMail);
+        var knownPermissions = Enum.GetValues<SitePermission>().Sum(permission => (long)permission);
+        var permissionLimit = $"""CASE WHEN t."LockedUser" > 0 THEN {lockedPermissions} ELSE {knownPermissions} END""";
+        if (sqlServer)
+        {
+            permissionLimit = $"CAST({permissionLimit} AS bigint)";
+        }
 
         return $"""
             {prefix}
@@ -119,35 +137,44 @@ internal sealed class ReadQuery
                 JOIN {qualifier}"Groups" g ON g."GroupId" = m."GroupId"
                     AND g."TenantId" = @tenant AND g."Disabled" = {active}
             ), target AS (
-                SELECT s."SiteId", inherited."SiteId" AS "PermissionSiteId", s."SiteSettings"
+                SELECT s."SiteId", permission_source."SiteId" AS "PermissionSiteId", s."SiteSettings", s."LockedUser"
                 FROM {qualifier}"Sites" s
                 LEFT JOIN {qualifier}"Sites" inherited ON inherited."TenantId" = s."TenantId"
                     AND inherited."SiteId" = s."InheritPermission"
+                LEFT JOIN {qualifier}"Sites" permission_source ON permission_source."TenantId" = inherited."TenantId"
+                    AND permission_source."SiteId" = inherited."InheritPermission"
                 WHERE s."TenantId" = @tenant AND s."SiteId" = @site AND s."ReferenceType" = '{table}'
                     AND {supportedSite}
+            ), site_access AS (
+                SELECT {sitePermissions} AS "PermissionMask"
+                FROM target t CROSS JOIN principal p
+                JOIN {qualifier}"Permissions" a ON a."ReferenceId" = t."PermissionSiteId"
+                WHERE {MatchesPrincipal()}
             )
-            SELECT {(sqlServer ? "TOP (@take)" : "")} r."{id}", r."Title", r."CreatedTime", r."UpdatedTime", p."TimeZone", {zone}/*FIELDS*/
+            SELECT r."{id}", r."Title", r."CreatedTime", r."UpdatedTime", p."TimeZone", {zone},
+                t."SiteSettings", p."DeptId", (SELECT {groups} FROM membership m),
+                sa."PermissionMask" & {permissionLimit},
+                CASE WHEN r."Manager" = @user THEN {(int)RecordUser.Manager} ELSE 0 END
+                    + CASE WHEN r."Owner" = @user THEN {(int)RecordUser.Owner} ELSE 0 END
+                    + CASE WHEN r."Creator" = @user THEN {(int)RecordUser.Creator} ELSE 0 END
+                    + CASE WHEN r."Updator" = @user THEN {(int)RecordUser.Updator} ELSE 0 END/*FIELDS*/
             FROM target t
             CROSS JOIN principal p
+            CROSS JOIN site_access sa
             JOIN {qualifier}"{table}" r ON r."SiteId" = t."SiteId"
             WHERE r."{id}" > @after
-                AND (EXISTS (
-                    SELECT 1 FROM {qualifier}"Permissions" a
-                    WHERE a."ReferenceId" = t."PermissionSiteId"
-                        AND {HasReadPermission()}
-                ) OR EXISTS (
+                AND ((sa."PermissionMask" & 1) = 1 OR EXISTS (
                     SELECT 1 FROM {qualifier}"Permissions" a
                     WHERE a."ReferenceId" = r."{id}"
-                        AND {HasReadPermission()}
+                        AND (a."PermissionType" & 1) = 1 AND {MatchesPrincipal()}
                 ))
             ORDER BY r."{id}"
-            {(sqlServer ? "" : "LIMIT @take")};
+            {(sqlServer ? "OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY" : "LIMIT @take OFFSET @offset")};
             """;
     }
 
-    private static string HasReadPermission() => """
-        (a."PermissionType" & 1) = 1
-        AND (a."UserId" IN (p."UserId", -1) OR a."DeptId" = p."DeptId"
+    private static string MatchesPrincipal() => """
+        (a."UserId" IN (p."UserId", -1) OR a."DeptId" = p."DeptId"
             OR a."GroupId" IN (SELECT g."GroupId" FROM membership g))
         """;
 }

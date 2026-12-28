@@ -48,13 +48,19 @@ MySQL は接続セッションの `time_zone` を使います。名前付きゾ�
 
 - 呼び出し側で、本人確認済みセッションから接続先 DB に対応する `TenantId` と `UserId` を取得します。HTTP リクエストなどから受け取った ID は本人の証明になりません。DB の接続情報と許可サイト一覧はサーバーで保持します。
 - 毎回 DB で利用者のテナント・無効・ロックアウトを確認します。有効な組織・グループ、利用者本人、全利用者に付与されたサイトまたはレコードの読取り権限を評価します。サイト権限は継承元を参照します。管理者特権だけで得られる閲覧や匿名公開は対象外です。
-- 項目の読取り制御、サイト統合、サイト固有のサーバースクリプトが設定されたサイトからは結果を返しません。拡張 SQL・拡張サーバースクリプト・独自ビューなどで閲覧範囲を決めているサイトには Pleasanter API を使ってください。直結を許可するサイトでは、これらの仕組みを含めて運用側で確認してください。
-- DB ロールには参照に必要な権限だけを付与してください。対象は `Users`、`Depts`、`Groups`、`GroupMembers`、`Sites`、`Permissions` と、利用する `Issues` または `Results` の参照列です。接続はアンビエントトランザクションの外で開きます。
+- 項目の読取り制御は、利用者・有効な組織・有効なグループ・必要なサイト権限、または各レコードの管理者・担当者・作成者・更新者で評価します。必要なサイト権限が複数ある場合はすべて必要です。有効な許可条件のどれかを満たしたときに、値を返します。
+- 閲覧権限のない標準項目は C# では `null` となり、JSON ではプロパティが省略されます。追加項目の拒否は `Fields` からキーを省略します。タイトルは DB に保存された単独の `Title` を返します。
+- サイト統合、サイト固有のサーバースクリプトが設定されたサイトからは結果を返しません。拡張 SQL・拡張サーバースクリプト・独自ビューなどで閲覧範囲を決めているサイトには Pleasanter API を使ってください。直結を許可するサイトでは、これらの仕組みを含めて運用側で確認してください。
+- DB ロールには参照に必要な権限だけを付与してください。対象は `Users`、`Depts`、`Groups`、`GroupMembers`、`Sites`、`Permissions` と、利用する `Issues` または `Results` の参照列です。列単位で付与している場合は、サイトの `LockedUser` とレコードの `Manager`、`Owner`、`Creator`、`Updator` の参照権限が必要です。接続はアンビエントトランザクションの外で開きます。
 
 ## ページ取得
 
 権限の確認とデータ取得を単一の SELECT で行います。次ページには `NextAfterId` を `afterId` として渡してください。権限はページごとに評価します。件数の事前集計を省き、設定したページサイズより 1 件だけ多く取得して次ページの有無を判定します。本番データでの応答時間は、DB との通信距離、対象レコード数、実行計画に依存します。
 
+レコード ID に読取り制御があるサイトでは、次ページの情報を `NextOffset` で返します。その値を `ReadPageAtOffsetAsync` の `offset` に渡し、同じ利用者・サイト・列指定で続きのページを取得してください。途中でレコードや権限が変わる場合、オフセットで取得するページの境界も変わります。
+
 参照（2026-12-28） [Pleasanter のアクセス制御](https://pleasanter.org/ja/manual/users-guide/access-control/access-controls/) · [SQL Server のスナップショット設定](https://learn.microsoft.com/en-us/sql/t-sql/statements/alter-database-transact-sql-set-options) · [SQL Server の CURRENT_TIMEZONE_ID](https://learn.microsoft.com/en-us/sql/t-sql/functions/current-timezone-id-transact-sql) · [PostgreSQL のタイムゾーン設定](https://www.postgresql.org/docs/current/runtime-config-client.html)
 
 参照（2026-12-28） [Pleasanter の項目拡張](https://pleasanter.org/ja/manual/products-info/enterprise-edition/columns-expansion/) · [PostgreSQL の COLUMNS](https://www.postgresql.org/docs/current/infoschema-columns.html) · [SQL Server の COLUMNS](https://learn.microsoft.com/en-us/sql/relational-databases/system-information-schema-views/columns-transact-sql) · [MySQL の COLUMNS](https://dev.mysql.com/doc/refman/8.0/en/information-schema-columns-table.html) · [MySQL の JSON_TABLE](https://dev.mysql.com/doc/refman/8.0/en/json-table-functions.html)
+
+参照（2026-12-28） [Pleasanter の項目のアクセス制御](https://www.pleasanter.org/ja/manual/managers-guide/manage-table/column-access-control/)

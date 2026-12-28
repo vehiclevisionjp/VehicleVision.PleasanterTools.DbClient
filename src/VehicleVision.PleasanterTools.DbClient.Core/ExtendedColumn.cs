@@ -80,15 +80,16 @@ internal sealed partial class ExtendedColumn
     }
 
     public static IReadOnlyDictionary<string, object?> ReadFields(
-        DbDataReader reader, IReadOnlyList<ExtendedColumn> fields, HashSet<string> enabled, RecordTimeConverter times)
+        DbDataReader reader, IReadOnlyList<ExtendedColumn> fields, HashSet<string> enabled, RecordTimeConverter times,
+        ColumnReadAccess access, RecordUser recordUsers, int firstOrdinal)
     {
         var values = new Dictionary<string, object?>(StringComparer.Ordinal);
         for (var index = 0; index < fields.Count; index++)
         {
             var field = fields[index];
-            if (enabled.Contains(field.Name))
+            if (enabled.Contains(field.Name) && access.Allows(field.Name, recordUsers))
             {
-                values.Add(field.Name, field.GetValue(reader, index + 7, times));
+                values.Add(field.Name, field.GetValue(reader, index + firstOrdinal, times));
             }
         }
 
