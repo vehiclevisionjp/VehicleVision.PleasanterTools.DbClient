@@ -62,7 +62,7 @@ internal sealed class ReadQuery
     private string Render(Template template, IReadOnlyList<ExtendedColumn>? fields, ViewQuery? view = null)
     {
         var projection = fields is { Count: > 0 }
-            ? ", " + string.Join(", ", fields.Select(field => $"r.\"{field.Name}\""))
+            ? ", " + string.Join(", ", fields.Select(field => field.SqlProjection))
             : "";
         var sql = template.Authorization;
         if (view is not null)
@@ -234,7 +234,8 @@ internal sealed class ReadQuery
         var viewContext = $"""
             , view_context AS (
                 SELECT t."SiteSettings", p."DeptId", (SELECT {contextGroups} FROM membership m) AS "Membership",
-                    sa."PermissionMask" & {permissionLimit} AS "PermissionMask", {zone} AS "DatabaseTimeZone"
+                    sa."PermissionMask" & {permissionLimit} AS "PermissionMask", {zone} AS "DatabaseTimeZone",
+                    COALESCE(p."TimeZone", '') AS "UserTimeZone"
                 FROM target t CROSS JOIN principal p CROSS JOIN site_access sa
                 WHERE {siteRead}
             )
@@ -263,6 +264,7 @@ internal sealed class ReadQuery
                 FROM view_context c
                 WHERE {sameSettings} AND {sameGroups}
                     AND COALESCE(c."DeptId", 0) = @viewDept AND c."PermissionMask" = @viewMask
+                    AND c."UserTimeZone" = @viewUserZone
             )
             """;
         var itemsJoin = $"""
