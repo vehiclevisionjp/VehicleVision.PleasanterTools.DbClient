@@ -49,15 +49,7 @@ internal sealed class ViewQuery
         var extended = new List<ExtendedColumn>();
         foreach (var name in filters.Select(filter => filter.Column).Concat(requestedSorts.Select(sort => sort.Column)).Distinct())
         {
-            var kind = name switch
-            {
-                "Title" or "Body" => "Text",
-                "CreatedTime" or "UpdatedTime" => "Date",
-                "StartTime" or "CompletionTime" when table == PleasanterTable.Issues => "Date",
-                "Status" or "Manager" or "Owner" or "Creator" or "Updator" => "Int",
-                _ when name == id => "Id",
-                _ => null
-            };
+            var kind = StandardKind(table, name);
             if (kind is null)
             {
                 var column = ExtendedColumn.Parse(name);
@@ -89,13 +81,26 @@ internal sealed class ViewQuery
         sorts = sortList.ToArray();
     }
 
-    public void Authorize(string settings, ColumnReadAccess access)
+    internal static string? StandardKind(PleasanterTable table, string name) => name switch
+    {
+        "Title" or "Body" => "Text",
+        "CreatedTime" or "UpdatedTime" => "Date",
+        "StartTime" or "CompletionTime" when table == PleasanterTable.Issues => "Date",
+        "WorkValue" or "ProgressRate" when table == PleasanterTable.Issues => "Num",
+        "Status" or "Manager" or "Owner" or "Creator" or "Updator" or "Ver" => "Int",
+        "SiteId" => "Id",
+        "IssueId" when table == PleasanterTable.Issues => "Id",
+        "ResultId" when table == PleasanterTable.Results => "Id",
+        _ => null
+    };
+
+    public void Authorize(string settings, ColumnReadAccess access, IReadOnlySet<string>? savedGrid = null)
     {
         var siteColumns = ExtendedColumn.ReadSettings(settings);
         if (kinds.Keys.Any(name => !access.Allows(name, RecordUser.None))
             || (sorts.TakeWhile(sort => sort.Column != id).Any(sort => sort.Column == "UpdatedTime")
                 && !access.Allows("UpdatedTime", RecordUser.None))
-            || ExtendedColumns.Any(column => !siteColumns.Enabled.Contains(column.Name)))
+            || ExtendedColumns.Any(column => !siteColumns.Enabled.Contains(column.Name) && savedGrid?.Contains(column.Name) != true))
         {
             throw new ArgumentException("フィルタまたは並び順に利用できない項目が指定されました。", "view");
         }

@@ -93,7 +93,23 @@ var page = await client.ReadViewAsync(
 
 並び順は `Sorts` の指定順です。標準 API と同様に、未指定の更新日時とレコード ID を降順で補います。続きは同じ条件で `NextOffset` を渡してください。ケース比較や文字列順の結果は接続先 DB の照合順序に従います。タイトルの並び替えには `Items.ReferenceId` と `Items.Title` の SELECT 権限が必要です。
 
-条件列は利用者が全レコードで読める項目に限ります。保存済みビュー、リンク先の項目、複数選択項目、全文検索、列をまたぐ OR、否定や任意の API `View` JSON が必要な場合は標準 API を使ってください。 [Pleasanter の列フィルタとソート](https://pleasanter.org/ja/manual/developers-guide/json-data-layout/api-view/api-view-columnfilter/)
+条件列は利用者が全レコードで読める項目に限ります。リンク先の項目、複数選択項目、全文検索、列をまたぐ OR、否定や任意の API `View` JSON が必要な場合は標準 API を使ってください。 [Pleasanter の列フィルタとソート](https://pleasanter.org/ja/manual/developers-guide/json-data-layout/api-view/api-view-columnfilter/)
+
+### 保存済みビュー
+
+```csharp
+var page = await client.ReadSavedViewAsync(
+    new PleasanterUser(verifiedTenantId, verifiedUserId),
+    siteId, viewId: 7, cancellationToken: cancellationToken);
+```
+
+サイトに保存されたビューの列条件、並び順、一覧項目を使います。ビューに一覧項目の指定がなければサイトの一覧設定を使います。続きのページには同じビュー ID と `NextOffset` を指定します。サイトの読取り権限と、ビューの利用者・組織・グループ制限を確認します。サイトにビュー ID が存在しない場合と利用できない場合は `NotFound` を返します。
+
+返す項目は、標準 API の `KeyValues` を列名と値の形式で取得したときの閲覧可能な一覧項目に対応します。数値は保存値を返し、日時は指定されたタイムゾーンで返します。ビューから外れた項目や権限がない項目は省略します。レコードごとに権限が変わる項目も対象です。DB の読取り用ロールには、ビューの表示・条件で参照する列の SELECT 権限が必要です。
+
+レコードの管理者・担当者を条件とする項目制御では、ビューの一覧項目に含まれ、閲覧可能な管理者・担当者の値を使います。残作業量の表示には作業量と進捗率の SELECT 権限も必要です。
+
+保存済みビューは上記の単独の列条件と複数列ソートに対応します。日付条件は利用者のタイムゾーンが設定された固定日時を扱います。相対日付、自分・未完了などの簡易フィルタ、履歴、全文検索、リンク項目、複数選択やセッションのフィルタを引き継ぐビューは標準 API を利用してください。
 
 ## 個別取得
 
