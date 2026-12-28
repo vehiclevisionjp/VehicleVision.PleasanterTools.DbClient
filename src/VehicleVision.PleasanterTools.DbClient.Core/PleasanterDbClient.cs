@@ -67,6 +67,9 @@ public sealed class PleasanterDbClient(
     /// <summary>保存済みビューの全文検索に添付本文を含める。Pleasanter の SearchDocuments と合わせる。</summary>
     public bool SearchDocuments { get; init; }
 
+    /// <summary>保存済みビューのリンク項目に、閲覧可能なリンク先の表示名を使う。</summary>
+    public bool DisplayLinkTitles { get; init; }
+
     /// <summary>保存済みビューの相対日付に適用する Pleasanter の Rds.MinimumTime。既定値は 3 ミリ秒。</summary>
     public int RelativeDateMinimumTimeMilliseconds
     {
@@ -214,7 +217,9 @@ public sealed class PleasanterDbClient(
             var department = context.IsDBNull(1) ? 0 : context.GetInt32(1);
             var groups = context.GetString(2);
             var mask = Convert.ToInt64(context.GetValue(3));
+            var databaseZone = context.IsDBNull(4) ? "" : context.GetString(4);
             var userZone = context.GetString(5);
+            await context.DisposeAsync();
             if (savedViewId is int viewId)
             {
                 savedView = SavedView.Load(settings, table, viewId, user.UserId, department, groups, userZone,
@@ -225,9 +230,30 @@ public sealed class PleasanterDbClient(
                 }
                 fields = savedView.Fields;
                 viewQuery = new(dbms, table, savedView.Query);
+                viewQuery.ConfigureLinkTitles(savedView.Grid, DisplayLinkTitles);
             }
             viewQuery!.Authorize(settings, new(settings, user.UserId, department, groups, mask), savedView?.Grid, SearchDocuments);
-            var storageZone = storedTimeZone ?? databaseTimeZone ?? RecordTimeConverter.ResolveDatabaseZone(context.GetString(4));
+            if (viewQuery.LinkTitles is { } titles)
+            {
+                await using var linkContext = connection.CreateCommand();
+                linkContext.CommandText = query.ForLinkContext(table, titles);
+                AddScope(linkContext, user, siteId);
+                foreach (var parameter in titles.Parameters(context: true))
+                {
+                    AddParameter(linkContext, parameter.Name, parameter.Type, parameter.Value);
+                }
+                await using var targetSites = await linkContext.ExecuteReaderAsync(cancellationToken);
+                while (await targetSites.ReadAsync(cancellationToken))
+                {
+                    titles.AddSite(targetSites.GetInt64(0), targetSites.GetString(1), targetSites.GetString(2),
+                        Convert.ToInt64(targetSites.GetValue(3)), user.UserId, department, groups);
+                }
+                foreach (var parameter in titles.Parameters())
+                {
+                    AddParameter(command, parameter.Name, parameter.Type, parameter.Value);
+                }
+            }
+            var storageZone = storedTimeZone ?? databaseTimeZone ?? RecordTimeConverter.ResolveDatabaseZone(databaseZone);
             command.CommandText = query.ForView(table, fields, viewQuery);
             AddParameter(command, "@viewSettings", DbType.String, settings);
             AddParameter(command, "@viewDept", DbType.Int32, department);
@@ -330,7 +356,8 @@ public sealed class PleasanterDbClient(
                 databaseTimeZone ?? RecordTimeConverter.ResolveDatabaseZone(reader.GetString(5)),
                 storedTimeZone,
                 timeZone == PleasanterTimeZone.User && !reader.IsDBNull(4) ? reader.GetString(4) : null);
-            records.Add(ProjectRecord(reader, idColumn, fields, siteColumns, timeConverter, access, savedView?.Grid, gridRoles));
+            records.Add(ProjectRecord(reader, idColumn, fields, siteColumns, timeConverter, access,
+                savedView?.Grid, gridRoles, viewQuery?.LinkTitles));
         }
 
         return new(records.AsReadOnly(), null);
@@ -339,7 +366,7 @@ public sealed class PleasanterDbClient(
     internal static PleasanterRecord ProjectRecord(
         DbDataReader reader, string idColumn, IReadOnlyList<ExtendedColumn> fields,
         ExtendedColumn.SiteColumns? siteColumns, RecordTimeConverter times, ColumnReadAccess access,
-        IReadOnlySet<string>? grid = null, RecordUser gridRoles = RecordUser.All)
+        IReadOnlySet<string>? grid = null, RecordUser gridRoles = RecordUser.All, LinkTitles? linkTitles = null)
     {
         var recordUsers = (RecordUser)Convert.ToInt32(reader.GetValue(10)) & gridRoles;
         var record = new PleasanterRecord(
@@ -350,7 +377,7 @@ public sealed class PleasanterDbClient(
         return siteColumns is null ? record : record with
         {
             Fields = ExtendedColumn.ReadFields(reader, fields, siteColumns, times, access, recordUsers,
-                firstOrdinal: 11, savedGrid: grid is not null)
+                firstOrdinal: 11, savedGrid: grid is not null, linkTitles: linkTitles)
         };
 
         bool Visible(string column) => (grid is null || grid.Contains(column)) && access.Allows(column, recordUsers);
