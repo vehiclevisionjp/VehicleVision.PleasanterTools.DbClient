@@ -51,7 +51,6 @@ internal sealed class ReadQuery
         var sqlServer = dbms == PleasanterDbms.SqlServer;
         var qualifier = schema is null ? "" : $"\"{schema}\".";
         var prefix = sqlServer ? """
-            SET QUOTED_IDENTIFIER ON;
             SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
             IF NOT EXISTS (
                 SELECT 1 FROM sys.databases
