@@ -9,6 +9,7 @@ public sealed record PleasanterView
 {
     public IReadOnlyList<PleasanterColumnFilter> Filters { get; init; } = [];
     public IReadOnlyList<PleasanterSort> Sorts { get; init; } = [];
+    internal SavedSearch? Search { get; init; }
 }
 
 /// <summary>同じ列に対し、いずれかの値条件に一致するレコードを取得する。</summary>
@@ -30,13 +31,17 @@ internal sealed class ViewQuery
     private readonly Dictionary<string, string> kinds = new(StringComparer.Ordinal);
     private readonly HashSet<string> nullableNumbers = new(StringComparer.Ordinal);
     private readonly string id;
+    private readonly SavedSearch? search;
+    private readonly SavedSearch.SearchPlan? searchPlan;
 
     public IReadOnlyList<ExtendedColumn> ExtendedColumns { get; }
-    public bool SortsByTitle => sorts.Any(sort => sort.Column == "Title");
+    public bool RequiresItems => searchPlan is { Values.Length: > 0 } || sorts.Any(sort => sort.Column == "Title");
 
     public ViewQuery(PleasanterDbms dbms, PleasanterTable table, PleasanterView view)
     {
         this.dbms = dbms;
+        search = view.Search;
+        searchPlan = search?.Compile(dbms);
         id = table == PleasanterTable.Issues ? "IssueId" : "ResultId";
         filters = view.Filters.Select(filter => filter with { AnyOf = filter.AnyOf.ToArray() }).ToArray();
         var requestedSorts = view.Sorts.ToArray();
@@ -107,6 +112,16 @@ internal sealed class ViewQuery
 
         // リンク値の表示名や複数選択の要素は、単独の列値と異なる。
         using var document = JsonDocument.Parse(settings);
+        if (search?.SearchesTitle == true && searchPlan is { Values.Length: > 0 })
+        {
+            var titleColumns = ReadProperty(document.RootElement, "TitleColumns");
+            if (!access.Allows("Title", RecordUser.None)
+                || (titleColumns.ValueKind == JsonValueKind.Array && titleColumns.EnumerateArray()
+                    .Any(column => !access.Allows(column.GetString()!, RecordUser.None))))
+            {
+                throw new ArgumentException("タイトルの検索に必要な項目を閲覧できません。", "view");
+            }
+        }
         foreach (var property in document.RootElement.EnumerateObject())
         {
             if (property.Value.ValueKind != JsonValueKind.Array)
@@ -147,7 +162,8 @@ internal sealed class ViewQuery
         {
             var index = 0;
             return string.Concat(filters.Select(filter => " AND (" + string.Join(" OR ",
-                filter.AnyOf.Select(condition => FilterExpression(filter.Column, condition, index++))) + ")"));
+                filter.AnyOf.Select(condition => FilterExpression(filter.Column, condition, index++))) + ")"))
+                + searchPlan?.Predicate;
         }
     }
 
@@ -172,6 +188,13 @@ internal sealed class ViewQuery
             if (condition.Operator == PleasanterFilterOperator.Between)
             {
                 yield return Parameter($"@viewUpper{index}", kind, condition.UpperValue!, storedZone);
+            }
+        }
+        if (searchPlan is not null)
+        {
+            for (var index = 0; index < searchPlan.Values.Length; index++)
+            {
+                yield return ($"@savedSearch{index}", DbType.String, searchPlan.Values[index]);
             }
         }
     }

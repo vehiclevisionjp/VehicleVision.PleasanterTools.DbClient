@@ -7,7 +7,7 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
 {
     private static readonly string[] UnsupportedOptions =
     [
-        "Incomplete", "Own", "NearCompletionTime", "Delay", "Overdue", "Search", "KeepFilterState",
+        "Incomplete", "Own", "NearCompletionTime", "Delay", "Overdue", "KeepFilterState",
         "KeepSorterState", "ColumnFilterNegatives", "ColumnFilterExpressions", "ViewExtensionsHash", "ShowHistory",
         "MergeSessionViewFilters", "MergeSessionViewSorters", "OnSelectingWhere", "OnSelectingOrderBy", "ColumnPlaceholders"
     ];
@@ -57,7 +57,30 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
             .Select(sort => ReadSort(sort))
             .OfType<PleasanterSort>()
             .ToArray();
-        return new(new() { Filters = filters, Sorts = sorts }, projected, fields);
+        return new(new() { Filters = filters, Sorts = sorts, Search = ReadSearch(root, view) }, projected, fields);
+    }
+
+    private static SavedSearch? ReadSearch(JsonElement site, JsonElement view)
+    {
+        var text = Property(view, "Search");
+        if (!HasValue(text))
+        {
+            return null;
+        }
+        if (text.ValueKind != JsonValueKind.String)
+        {
+            throw new JsonException("保存済みビューの検索キーワードは文字列で指定してください。");
+        }
+        var type = Property(site, "SearchType");
+        var mode = type.ToString().ToLowerInvariant() switch
+        {
+            "10" or "fulltext" => SavedSearchMode.FullText,
+            "" or "15" or "partialmatch" => SavedSearchMode.PartialMatch,
+            "20" or "matchinfrontoftitle" => SavedSearchMode.TitlePrefix,
+            "30" or "broadmatchoftitle" => SavedSearchMode.TitleContains,
+            _ => throw new NotSupportedException("保存済みビューの検索方式に対応していません。")
+        };
+        return new(text.GetString()!, mode);
     }
 
     private static bool CanUse(JsonElement view, int userId, int deptId, string groupsJson)
