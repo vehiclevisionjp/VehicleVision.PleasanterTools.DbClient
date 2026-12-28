@@ -26,7 +26,7 @@
 
 ## プロジェクト
 
-Pleasanter の閲覧権限を適用する読み取り専用 .NET 10 ライブラリ。PostgreSQL と SQL Server の既存テーブルを参照する。対応範囲と認証の前提は [アーキテクチャ方針](../_documents/アーキテクチャ方針.md) を確認する。
+Pleasanter の閲覧権限を適用する読み取り専用 .NET 10 ライブラリ。PostgreSQL、SQL Server、MySQL の既存テーブルを参照する。対応範囲と認証の前提は [アーキテクチャ方針](../_documents/アーキテクチャ方針.md) を確認する。
 
 ## 作業の進め方
 
