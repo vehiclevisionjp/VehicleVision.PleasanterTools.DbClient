@@ -197,6 +197,21 @@ var attachment = await client.ReadAttachmentAsync(
 
 ファイル本体はメモリに読み込みます。DB 外にあるファイルや本文・説明・コメントに貼り付けた画像には標準 API を、ストリーミングには Pleasanter のダウンロード機能を利用してください。DB ロールには添付項目の列と `Binaries` の `BinaryId`、`ReferenceId`、`TenantId`、`BinaryType`、`Guid`、`FileName`、`Size`、`ContentType`、`Bin` の SELECT 権限が必要です。 [Pleasanter の添付ファイル取得](https://pleasanter.org/ja/manual/developers-guide/api/table-operations/api-attachment-get/)
 
+## 変更履歴の取得
+
+```csharp
+var versions = await client.ReadRecordHistoryAsync(
+    new PleasanterUser(verifiedTenantId, verifiedUserId),
+    siteId, recordId, PleasanterHistoryMode.NormalAndHistory,
+    columns: ["ClassA", "NumA"], cancellationToken: cancellationToken);
+```
+
+`ReadRecordHistoryAsync` は個別レコード、`ReadHistoryAsync` はサイト内の変更履歴を取得します。`History` は過去版、`NormalAndHistory` は現行版と過去版を返します。各行は `IsCurrent` で現行版かどうかを示します。並び順は更新日時、レコード ID、版番号の降順です。続きは `NextOffset` を渡してください。閲覧できる現行レコードに過去版がなければ `History` は空のページを返します。 [標準 API のテーブル種類](https://pleasanter.org/ja/manual/developers-guide/script/script-api/script-api-get/)
+
+履歴を取得するには、現在も同じサイト内の現行レコードが閲覧できる必要があります。個別取得はレコード単位の読取り権限でも利用できます。一覧にはサイトの読取り権限が必要です。対象が見つからない場合や閲覧できない場合は `NotFound` を返します。項目の判定に担当者などのレコード内の利用者が関わる場合は、現行版と該当する過去版の両方で許可される項目を返します。履歴の復元や削除済みのレコードの取得は対象外です。
+
+DB の読取り用ロールには、現行テーブルの ID、サイト ID、版番号、担当者などの権限判定に使う列と、`Issues_history` または `Results_history` の対応する列・出力項目の SELECT 権限が必要です。
+
 参照（2026-12-28） [Pleasanter のアクセス制御](https://pleasanter.org/ja/manual/users-guide/access-control/access-controls/) · [SQL Server のスナップショット設定](https://learn.microsoft.com/en-us/sql/t-sql/statements/alter-database-transact-sql-set-options) · [SQL Server の CURRENT_TIMEZONE_ID](https://learn.microsoft.com/en-us/sql/t-sql/functions/current-timezone-id-transact-sql) · [PostgreSQL のタイムゾーン設定](https://www.postgresql.org/docs/current/runtime-config-client.html)
 
 参照（2026-12-28） [Pleasanter の項目拡張](https://pleasanter.org/ja/manual/products-info/enterprise-edition/columns-expansion/) · [PostgreSQL の COLUMNS](https://www.postgresql.org/docs/current/infoschema-columns.html) · [SQL Server の COLUMNS](https://learn.microsoft.com/en-us/sql/relational-databases/system-information-schema-views/columns-transact-sql) · [MySQL の COLUMNS](https://dev.mysql.com/doc/refman/8.0/en/information-schema-columns-table.html) · [MySQL の JSON_TABLE](https://dev.mysql.com/doc/refman/8.0/en/json-table-functions.html)

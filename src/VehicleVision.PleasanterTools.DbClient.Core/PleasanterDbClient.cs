@@ -479,10 +479,7 @@ public sealed partial class PleasanterDbClient(
                 }
             }
 
-            timeConverter ??= new(
-                databaseTimeZone ?? RecordTimeConverter.ResolveDatabaseZone(reader.GetString(5)),
-                storedTimeZone,
-                timeZone == PleasanterTimeZone.User && !reader.IsDBNull(4) ? reader.GetString(4) : null);
+            timeConverter ??= GetRecordTimeConverter(reader, timeZone);
             records.Add(ProjectRecord(reader, idColumn, fields, siteColumns, timeConverter, access,
                 savedView?.Grid, gridRoles, viewQuery?.LinkTitles));
         }
@@ -495,7 +492,8 @@ public sealed partial class PleasanterDbClient(
     internal static PleasanterRecord ProjectRecord(
         DbDataReader reader, string idColumn, IReadOnlyList<ExtendedColumn> fields,
         ExtendedColumn.SiteColumns? siteColumns, RecordTimeConverter times, ColumnReadAccess access,
-        IReadOnlySet<string>? grid = null, RecordUser gridRoles = RecordUser.All, LinkTitles? linkTitles = null)
+        IReadOnlySet<string>? grid = null, RecordUser gridRoles = RecordUser.All, LinkTitles? linkTitles = null,
+        RecordUser? currentRecordUsers = null)
     {
         var recordUsers = (RecordUser)Convert.ToInt32(reader.GetValue(10)) & gridRoles;
         var record = new PleasanterRecord(
@@ -506,17 +504,23 @@ public sealed partial class PleasanterDbClient(
         return siteColumns is null ? record : record with
         {
             Fields = ExtendedColumn.ReadFields(reader, fields, siteColumns, times, access, recordUsers,
-                firstOrdinal: 11, savedGrid: grid is not null, linkTitles: linkTitles)
+                firstOrdinal: 11, savedGrid: grid is not null, linkTitles: linkTitles, currentRecordUsers: currentRecordUsers)
         };
 
-        bool Visible(string column) => (grid is null || grid.Contains(column)) && access.Allows(column, recordUsers);
+        bool Visible(string column) => (grid is null || grid.Contains(column)) && access.Allows(column, recordUsers, currentRecordUsers);
     }
 
+    private RecordTimeConverter GetRecordTimeConverter(DbDataReader reader, PleasanterTimeZone timeZone) => new(
+        databaseTimeZone ?? RecordTimeConverter.ResolveDatabaseZone(reader.GetString(5)),
+        storedTimeZone,
+        timeZone == PleasanterTimeZone.User && !reader.IsDBNull(4) ? reader.GetString(4) : null);
+
     private async Task<Dictionary<string, string>> GetColumnTypesAsync(
-        DbConnection connection, PleasanterTable table, CancellationToken cancellationToken, bool requireReadAccess = false)
+        DbConnection connection, PleasanterTable table, CancellationToken cancellationToken, bool requireReadAccess = false,
+        bool history = false)
     {
         var permissionFilter = requireReadAccess ? query.ColumnReadPermissionFilter : "";
-        var cache = permissionFilter.Length == 0 ? columnTypes : readableColumnTypes;
+        var cache = history ? historyColumnTypes : permissionFilter.Length == 0 ? columnTypes : readableColumnTypes;
         if (cache.TryGetValue(table, out var types))
         {
             return types;
@@ -534,7 +538,7 @@ public sealed partial class PleasanterDbClient(
             AddParameter(command, "@schema", DbType.String, query.Schema);
         }
 
-        AddParameter(command, "@table", DbType.String, table.ToString());
+        AddParameter(command, "@table", DbType.String, history ? $"{table}_history" : table.ToString());
         types = new(StringComparer.Ordinal);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))

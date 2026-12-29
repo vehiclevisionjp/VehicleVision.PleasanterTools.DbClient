@@ -109,7 +109,7 @@ internal sealed class ColumnReadAccess
         return roles;
     }
 
-    public bool Allows(string column, RecordUser recordUsers)
+    public bool Allows(string column, RecordUser recordUsers, RecordUser? currentRecordUsers = null)
     {
         if (!rules.TryGetValue(column, out var rule))
         {
@@ -133,7 +133,11 @@ internal sealed class ColumnReadAccess
             || (deptId > 0 && rule.Depts?.Contains(deptId) == true)
             || (rule.Groups?.Any(groups.Contains) == true)
             || (required != SitePermission.NotSet && (sitePermissions & required) == required)
-            || (rule.RecordUsers?.Any(role => (recordUsers & RoleOf(role)) != RecordUser.None) == true);
+            || (MatchesRecordRole(recordUsers)
+                && (currentRecordUsers is not { } current || MatchesRecordRole(current)));
+
+        bool MatchesRecordRole(RecordUser users) =>
+            rule.RecordUsers?.Any(role => (users & RoleOf(role)) != RecordUser.None) == true;
     }
 
     private static RecordUser RoleOf(string role) => role switch

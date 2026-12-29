@@ -172,15 +172,16 @@ internal sealed partial class ExtendedColumn
 
     public static IReadOnlyDictionary<string, object?> ReadFields(
         DbDataReader reader, IReadOnlyList<ExtendedColumn> fields, SiteColumns settings, RecordTimeConverter times,
-        ColumnReadAccess access, RecordUser recordUsers, int firstOrdinal, bool savedGrid = false, LinkTitles? linkTitles = null)
+        ColumnReadAccess access, RecordUser recordUsers, int firstOrdinal, bool savedGrid = false, LinkTitles? linkTitles = null,
+        RecordUser? currentRecordUsers = null)
     {
         var values = new Dictionary<string, object?>(StringComparer.Ordinal);
         for (var index = 0; index < fields.Count; index++)
         {
             var field = fields[index];
-            if ((savedGrid || settings.Enabled.Contains(field.Name)) && access.Allows(field.Name, recordUsers)
+            if ((savedGrid || settings.Enabled.Contains(field.Name)) && Visible(field.Name)
                 && (field.Name != "RemainingWorkValue"
-                    || (access.Allows("WorkValue", recordUsers) && access.Allows("ProgressRate", recordUsers))))
+                    || (Visible("WorkValue") && Visible("ProgressRate"))))
             {
                 var ordinal = index + firstOrdinal;
                 if (field.Joined is not null)
@@ -213,6 +214,8 @@ internal sealed partial class ExtendedColumn
         }
 
         return new ReadOnlyDictionary<string, object?>(values);
+
+        bool Visible(string name) => access.Allows(name, recordUsers, currentRecordUsers);
     }
 
     private object?[] ReadJoinedValues(string json, RecordTimeConverter times)
