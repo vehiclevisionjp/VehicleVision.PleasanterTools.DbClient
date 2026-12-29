@@ -3,6 +3,37 @@ namespace VehicleVision.PleasanterTools.DbClient.Core.Tests;
 public sealed class ReadQueryTests
 {
     [Theory]
+    [InlineData(PleasanterDbms.PostgreSql, "COUNT", '"')]
+    [InlineData(PleasanterDbms.SqlServer, "COUNT_BIG", '"')]
+    [InlineData(PleasanterDbms.MySql, "COUNT", '`')]
+    public void 件数を要求したときだけページ位置を除いた同じ条件でレコードを数える(
+        PleasanterDbms dbms, string count, char quote)
+    {
+        var query = new ReadQuery(dbms, null, readDatabaseTimeZone: true);
+        var view = new ViewQuery(dbms, PleasanterTable.Results, new()
+        {
+            Filters = [new("ClassA", [new(PleasanterFilterOperator.Equal, "対象")])]
+        });
+
+        Assert.DoesNotContain($"{count}(DISTINCT", query.For(PleasanterTable.Results));
+        Assert.DoesNotContain($"{count}(DISTINCT", query.ForView(PleasanterTable.Results, [], view));
+
+        var columns = $"r.{quote}ResultId{quote}";
+        var sql = query.ForView(PleasanterTable.Results, [], view, includeTotalCount: true);
+        var start = sql.IndexOf($"{count}(DISTINCT {columns})", StringComparison.Ordinal);
+        Assert.True(start >= 0);
+        var end = sql.IndexOf(", page AS (", start, StringComparison.Ordinal);
+        var aggregate = sql[start..end];
+
+        Assert.Contains($"(sa.{quote}PermissionMask{quote} & 1) = 1", aggregate);
+        Assert.Contains("EXISTS (SELECT 1 FROM view_current)", aggregate);
+        Assert.Contains("@viewFilter0", aggregate);
+        Assert.DoesNotContain("@after", aggregate);
+        Assert.DoesNotContain("@offset", aggregate);
+        Assert.DoesNotContain("@take", aggregate);
+    }
+
+    [Theory]
     [InlineData(PleasanterDbms.PostgreSql, PleasanterTable.Results, "ResultId")]
     [InlineData(PleasanterDbms.SqlServer, PleasanterTable.Issues, "IssueId")]
     [InlineData(PleasanterDbms.MySql, PleasanterTable.Results, "ResultId")]
