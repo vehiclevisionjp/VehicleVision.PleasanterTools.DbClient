@@ -66,6 +66,8 @@ MySQL は接続セッションの `time_zone` を使います。名前付きゾ�
 
 レコード ID に読取り制御があるサイトでは、次ページの情報を `NextOffset` で返します。その値を `ReadPageAtOffsetAsync` の `offset` に渡し、同じ利用者・サイト・列指定で続きのページを取得してください。途中でレコードや権限が変わる場合、オフセットで取得するページの境界も変わります。
 
+通常の一覧、列条件付きの一覧、保存済みビューの取得時に `includeTotalCount: true` を指定すると、閲覧権限と絞り込みを適用した一覧全体の件数を `TotalCount` に返します。ページの開始位置やサイズに関わらず同じ件数を返し、絞り込みに一致するレコードがなければ `0` を返します。ページ取得が拒否された場合と件数を指定していない場合は `null` です。 [標準 API のページング](https://pleasanter.org/ja/manual/FAQ/features-for-developers/faq-api-paging/)
+
 ### 絞り込みと並び替え
 
 `ReadViewAsync` で標準 API の `View.ColumnFilterHash` と `View.ColumnSorterHash` に相当する列条件を指定できます。

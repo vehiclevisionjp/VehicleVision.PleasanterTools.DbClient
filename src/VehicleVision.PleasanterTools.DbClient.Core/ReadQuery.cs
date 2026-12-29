@@ -34,16 +34,17 @@ internal sealed class ReadQuery
         resultById = Build(dbms, schema, "Results", "ResultId", readDatabaseTimeZone, individual: true);
     }
 
-    public string For(PleasanterTable table, IReadOnlyList<ExtendedColumn>? fields = null)
-        => Render(Select(table), fields);
+    public string For(PleasanterTable table, IReadOnlyList<ExtendedColumn>? fields = null, bool includeTotalCount = false)
+        => Render(Select(table), fields, includeTotalCount: includeTotalCount);
 
     public string ForRecord(PleasanterTable table, IReadOnlyList<ExtendedColumn> fields)
         => Render(Select(table, individual: true), fields);
 
-    public string ForView(PleasanterTable table, IReadOnlyList<ExtendedColumn> fields, ViewQuery view)
+    public string ForView(PleasanterTable table, IReadOnlyList<ExtendedColumn> fields, ViewQuery view,
+        bool includeTotalCount = false)
     {
         var template = Select(table);
-        return Render(template, fields, view);
+        return Render(template, fields, view, includeTotalCount);
     }
 
     public string ForViewContext(PleasanterTable table)
@@ -66,7 +67,8 @@ internal sealed class ReadQuery
         _ => throw new ArgumentOutOfRangeException(nameof(table))
     };
 
-    private string Render(Template template, IReadOnlyList<ExtendedColumn>? fields, ViewQuery? view = null)
+    private string Render(Template template, IReadOnlyList<ExtendedColumn>? fields, ViewQuery? view = null,
+        bool includeTotalCount = false)
     {
         var titles = view?.LinkTitles;
         var projection = fields is { Count: > 0 }
@@ -85,11 +87,24 @@ internal sealed class ReadQuery
         {
             sql += template.LinkAccess(titles.SiteParameters) + titles.VisibleItems(template.SchemaPrefix, MatchesPrincipal());
         }
-        sql += template.Page
-            .Replace("/*FIELDS*/", projection + view?.SortProjection, StringComparison.Ordinal)
+        var source = template.Source
             .Replace("/*ITEMS_JOIN*/", view?.RequiresItems == true ? template.ItemsJoin : "", StringComparison.Ordinal)
             .Replace("/*LINKED_JOINS*/", titles?.Joins(template.SchemaPrefix) ?? "", StringComparison.Ordinal)
-            .Replace("/*VIEW_WHERE*/", view is null ? "" : "AND EXISTS (SELECT 1 FROM view_current)" + view.FilterSql, StringComparison.Ordinal)
+            .Replace("/*VIEW_WHERE*/", view is null ? "" : "AND EXISTS (SELECT 1 FROM view_current)" + view.FilterSql, StringComparison.Ordinal);
+        if (includeTotalCount)
+        {
+            sql += $"""
+                , result_count AS (
+                    SELECT {template.CountExpression} AS "TotalCount"
+                    {source.Replace("/*PAGE_CURSOR*/", "", StringComparison.Ordinal)}
+                )
+                """;
+        }
+        sql += template.Page
+            .Replace("/*FIELDS*/", projection + view?.SortProjection, StringComparison.Ordinal)
+            .Replace("/*PAGE_SOURCE*/", source.Replace("/*PAGE_CURSOR*/", template.Cursor, StringComparison.Ordinal), StringComparison.Ordinal)
+            .Replace("/*TOTAL_COUNT*/", includeTotalCount ? """result_count."TotalCount", """ : "", StringComparison.Ordinal)
+            .Replace("/*COUNT_JOIN*/", includeTotalCount ? "CROSS JOIN result_count" : "", StringComparison.Ordinal)
             .Replace("/*ATTACHMENT_TABLE*/", template.AttachmentTable, StringComparison.Ordinal)
             .Replace("/*INNER_ORDER*/", view?.OrderBy ?? template.DefaultOrder, StringComparison.Ordinal)
             .Replace("/*OUTER_ORDER*/", view?.OrderBy ?? """page."RecordId" """, StringComparison.Ordinal)
@@ -101,7 +116,8 @@ internal sealed class ReadQuery
     private string Quote(string sql) => mysql ? sql.Replace('"', '`') : sql;
 
     private sealed record Template(
-        string Authorization, string Page, string ViewContext, string ViewGuard, string ItemsJoin, string AttachmentTable,
+        string Authorization, string Page, string Source, string Cursor, string CountExpression,
+        string ViewContext, string ViewGuard, string ItemsJoin, string AttachmentTable,
         string DefaultOrder, string SchemaPrefix, Func<string, string> LinkAccess);
 
     private static Template Build(
@@ -187,7 +203,9 @@ internal sealed class ReadQuery
                 WHERE a."ReferenceId" = r."{id}"
                     AND (a."PermissionType" & 1) = 1 AND {MatchesPrincipal()}
             ))
-            """ : $"""r."{id}" > @after AND {siteRead}""";
+            """ : siteRead;
+        var cursor = individual ? "" : $"""r."{id}" > @after AND""";
+        var countExpression = $"""{(sqlServer ? "COUNT_BIG" : "COUNT")}(DISTINCT r."{id}")""";
         var paging = individual ? "" : $"""
             ORDER BY /*INNER_ORDER*/
             {(sqlServer ? "OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY" : "LIMIT @take OFFSET @offset")}
@@ -224,6 +242,15 @@ internal sealed class ReadQuery
                 WHERE {MatchesPrincipal()}
             )
             """;
+        var source = $"""
+            FROM target t
+            CROSS JOIN principal p
+            CROSS JOIN site_access sa
+            JOIN {qualifier}"{table}" r ON r."SiteId" = t."SiteId"
+            /*ITEMS_JOIN*/
+            /*LINKED_JOINS*/
+            WHERE /*PAGE_CURSOR*/ {scope} /*VIEW_WHERE*/
+            """;
         var page = $"""
             , page AS (
                 SELECT r."{id}" AS "RecordId", r."Title", r."CreatedTime", r."UpdatedTime",
@@ -234,18 +261,13 @@ internal sealed class ReadQuery
                         + CASE WHEN r."Owner" = @user THEN {(int)RecordUser.Owner} ELSE 0 END
                         + CASE WHEN r."Creator" = @user THEN {(int)RecordUser.Creator} ELSE 0 END
                         + CASE WHEN r."Updator" = @user THEN {(int)RecordUser.Updator} ELSE 0 END AS "RecordUsers"/*FIELDS*/
-                FROM target t
-                CROSS JOIN principal p
-                CROSS JOIN site_access sa
-                JOIN {qualifier}"{table}" r ON r."SiteId" = t."SiteId"
-                /*ITEMS_JOIN*/
-                /*LINKED_JOINS*/
-                WHERE {scope} /*VIEW_WHERE*/
+                /*PAGE_SOURCE*/
                 {paging}
             )
-            SELECT page.*, /*VIEW_STATUS*/ CASE WHEN {siteRead} THEN 1 ELSE 0 END AS "SiteReadable"
+            SELECT page.*, /*TOTAL_COUNT*//*VIEW_STATUS*/ CASE WHEN {siteRead} THEN 1 ELSE 0 END AS "SiteReadable"
             FROM site_access sa
             LEFT JOIN page ON 1 = 1
+            /*COUNT_JOIN*/
             ORDER BY /*OUTER_ORDER*/;
             """;
         var contextGroups = sqlServer
@@ -290,7 +312,8 @@ internal sealed class ReadQuery
         var itemsJoin = $"""
             JOIN {qualifier}"Items" view_item ON view_item."ReferenceId" = r."{id}"
             """;
-        return new(authorization, page, viewContext, viewGuard, itemsJoin, $"{qualifier}\"Binaries\"", $"r.\"{id}\"", qualifier, LinkAccess);
+        return new(authorization, page, source, cursor, countExpression, viewContext, viewGuard, itemsJoin, $"{qualifier}\"Binaries\"",
+            $"r.\"{id}\"", qualifier, LinkAccess);
 
         string LinkAccess(string siteParameters) => $"""
             , link_access AS (
