@@ -44,7 +44,7 @@ public sealed record PleasanterPage(IReadOnlyList<PleasanterRecord> Records, lon
 /// <param name="schema">省略時は PostgreSQL で public、SQL Server で dbo、MySQL で接続の既定データベース。</param>
 /// <param name="databaseTimeZone">DB のタイムゾーンを明示する場合に指定する。省略時は DB から取得する。</param>
 /// <param name="storedTimeZone">保存時刻のタイムゾーンが DB のタイムゾーンと異なる場合に指定する。</param>
-public sealed class PleasanterDbClient(
+public sealed partial class PleasanterDbClient(
     PleasanterDbms dbms,
     Func<DbConnection> createConnection,
     IEnumerable<PleasanterSite> allowedSites,
@@ -62,6 +62,7 @@ public sealed class PleasanterDbClient(
 
     private readonly ReadQuery query = new(dbms, schema, readDatabaseTimeZone: databaseTimeZone is null);
     private readonly ConcurrentDictionary<PleasanterTable, Dictionary<string, string>> columnTypes = new();
+    private readonly ConcurrentDictionary<PleasanterTable, Dictionary<string, string>> readableColumnTypes = new();
     private int relativeDateMinimumTimeMilliseconds = 3;
 
     /// <summary>保存済みビューの全文検索に添付本文を含める。Pleasanter の SearchDocuments と合わせる。</summary>
@@ -407,9 +408,11 @@ public sealed class PleasanterDbClient(
     }
 
     private async Task<Dictionary<string, string>> GetColumnTypesAsync(
-        DbConnection connection, PleasanterTable table, CancellationToken cancellationToken)
+        DbConnection connection, PleasanterTable table, CancellationToken cancellationToken, bool requireReadAccess = false)
     {
-        if (columnTypes.TryGetValue(table, out var types))
+        var permissionFilter = requireReadAccess ? query.ColumnReadPermissionFilter : "";
+        var cache = permissionFilter.Length == 0 ? columnTypes : readableColumnTypes;
+        if (cache.TryGetValue(table, out var types))
         {
             return types;
         }
@@ -419,7 +422,7 @@ public sealed class PleasanterDbClient(
         command.CommandText = $"""
             SELECT COLUMN_NAME, DATA_TYPE
             FROM INFORMATION_SCHEMA.COLUMNS
-            WHERE TABLE_SCHEMA = {scope} AND TABLE_NAME = @table
+            WHERE TABLE_SCHEMA = {scope} AND TABLE_NAME = @table{permissionFilter}
             """;
         if (query.Schema is not null)
         {
@@ -434,7 +437,7 @@ public sealed class PleasanterDbClient(
             types.Add(reader.GetString(0), reader.GetString(1));
         }
 
-        return columnTypes.GetOrAdd(table, types);
+        return cache.GetOrAdd(table, types);
     }
 
     private static void AddParameter(DbCommand command, string name, DbType type, object value)

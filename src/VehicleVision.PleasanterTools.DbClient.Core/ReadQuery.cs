@@ -1,12 +1,13 @@
 namespace VehicleVision.PleasanterTools.DbClient;
 
-internal sealed class ReadQuery
+internal sealed partial class ReadQuery
 {
     private readonly Template issues;
     private readonly Template results;
     private readonly Template issueById;
     private readonly Template resultById;
     private readonly bool mysql;
+    private readonly PleasanterDbms dbms;
 
     public string? Schema { get; }
 
@@ -27,6 +28,7 @@ internal sealed class ReadQuery
         }
 
         Schema = schema;
+        this.dbms = dbms;
         mysql = dbms == PleasanterDbms.MySql;
         issues = Build(dbms, schema, "Issues", "IssueId", readDatabaseTimeZone, individual: false);
         results = Build(dbms, schema, "Results", "ResultId", readDatabaseTimeZone, individual: false);
@@ -102,7 +104,7 @@ internal sealed class ReadQuery
 
     private sealed record Template(
         string Authorization, string Page, string ViewContext, string ViewGuard, string ItemsJoin, string AttachmentTable,
-        string DefaultOrder, string SchemaPrefix, Func<string, string> LinkAccess);
+        string DefaultOrder, string SchemaPrefix, Func<string, string> LinkAccess, string AttachmentScope);
 
     private static Template Build(
         PleasanterDbms dbms, string? schema, string table, string id, bool readDatabaseTimeZone, bool individual)
@@ -181,16 +183,24 @@ internal sealed class ReadQuery
         }
 
         const string siteRead = """(sa."PermissionMask" & 1) = 1""";
-        var scope = individual ? $"""
-            r."{id}" = @record AND ({siteRead} OR EXISTS (
+        var recordRead = $"""
+            ({siteRead} OR EXISTS (
                 SELECT 1 FROM {qualifier}"Permissions" a
                 WHERE a."ReferenceId" = r."{id}"
                     AND (a."PermissionType" & 1) = 1 AND {MatchesPrincipal()}
             ))
-            """ : $"""r."{id}" > @after AND {siteRead}""";
+            """;
+        var scope = individual ? $"""r."{id}" = @record AND {recordRead}"""
+            : $"""r."{id}" > @after AND {siteRead}""";
         var paging = individual ? "" : $"""
             ORDER BY /*INNER_ORDER*/
             {(sqlServer ? "OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY" : "LIMIT @take OFFSET @offset")}
+            """;
+        var recordUsers = $"""
+            CASE WHEN r."Manager" = @user THEN {(int)RecordUser.Manager} ELSE 0 END
+                + CASE WHEN r."Owner" = @user THEN {(int)RecordUser.Owner} ELSE 0 END
+                + CASE WHEN r."Creator" = @user THEN {(int)RecordUser.Creator} ELSE 0 END
+                + CASE WHEN r."Updator" = @user THEN {(int)RecordUser.Updator} ELSE 0 END
             """;
 
         var authorization = $"""
@@ -230,10 +240,7 @@ internal sealed class ReadQuery
                     p."TimeZone", {zone} AS "DatabaseTimeZone", t."SiteSettings", p."DeptId",
                     (SELECT {groups} FROM membership m) AS "Membership",
                     sa."PermissionMask" & {permissionLimit} AS "ColumnPermissionMask",
-                    CASE WHEN r."Manager" = @user THEN {(int)RecordUser.Manager} ELSE 0 END
-                        + CASE WHEN r."Owner" = @user THEN {(int)RecordUser.Owner} ELSE 0 END
-                        + CASE WHEN r."Creator" = @user THEN {(int)RecordUser.Creator} ELSE 0 END
-                        + CASE WHEN r."Updator" = @user THEN {(int)RecordUser.Updator} ELSE 0 END AS "RecordUsers"/*FIELDS*/
+                    {recordUsers} AS "RecordUsers"/*FIELDS*/
                 FROM target t
                 CROSS JOIN principal p
                 CROSS JOIN site_access sa
@@ -290,7 +297,21 @@ internal sealed class ReadQuery
         var itemsJoin = $"""
             JOIN {qualifier}"Items" view_item ON view_item."ReferenceId" = r."{id}"
             """;
-        return new(authorization, page, viewContext, viewGuard, itemsJoin, $"{qualifier}\"Binaries\"", $"r.\"{id}\"", qualifier, LinkAccess);
+        var attachmentScope = $"""
+            , attachment_context AS (
+                SELECT b."BinaryId", t."SiteSettings", COALESCE(p."DeptId", 0) AS "DeptId",
+                    (SELECT {contextGroups} FROM membership m) AS "Membership",
+                    sa."PermissionMask" & {permissionLimit} AS "PermissionMask",
+                    {recordUsers} AS "RecordUsers"/*ATTACHMENT_FIELDS*/
+                FROM target t CROSS JOIN principal p CROSS JOIN site_access sa
+                JOIN {qualifier}"{table}" r ON r."SiteId" = t."SiteId"
+                JOIN {qualifier}"Binaries" b ON b."ReferenceId" = r."{id}"
+                WHERE b."TenantId" = @tenant AND b."Guid" = @guid AND b."BinaryType" = 'Attachments'
+                    AND {recordRead}
+            )
+            """;
+        return new(authorization, page, viewContext, viewGuard, itemsJoin, $"{qualifier}\"Binaries\"", $"r.\"{id}\"", qualifier, LinkAccess,
+            attachmentScope);
 
         string LinkAccess(string siteParameters) => $"""
             , link_access AS (
