@@ -70,7 +70,11 @@ internal sealed class ReadQuery
     {
         var titles = view?.LinkTitles;
         var projection = fields is { Count: > 0 }
-            ? ", " + string.Join(", ", fields.Select(field => titles?.Display(field.Name) ?? field.SqlProjection))
+            ? ", " + string.Join(", ", fields.Select(field => field.Joined is not null
+                ? $"""{titles!.ProjectedValue(field.Name)} AS "{field.Name}" """
+                : titles?.Display(field.Name) ?? field.SqlProjection))
+                + string.Concat(fields.Where(field => field.Joined is not null).Select(field =>
+                    $""", CASE WHEN {titles!.FieldVisible(field.Name)} THEN 1 ELSE 0 END AS "{titles.VisibilityAlias(field.Name)}" """))
             : "";
         var sql = template.Authorization;
         if (view is not null)
@@ -84,6 +88,7 @@ internal sealed class ReadQuery
         sql += template.Page
             .Replace("/*FIELDS*/", projection + view?.SortProjection, StringComparison.Ordinal)
             .Replace("/*ITEMS_JOIN*/", view?.RequiresItems == true ? template.ItemsJoin : "", StringComparison.Ordinal)
+            .Replace("/*LINKED_JOINS*/", titles?.Joins(template.SchemaPrefix) ?? "", StringComparison.Ordinal)
             .Replace("/*VIEW_WHERE*/", view is null ? "" : "AND EXISTS (SELECT 1 FROM view_current)" + view.FilterSql, StringComparison.Ordinal)
             .Replace("/*ATTACHMENT_TABLE*/", template.AttachmentTable, StringComparison.Ordinal)
             .Replace("/*INNER_ORDER*/", view?.OrderBy ?? template.DefaultOrder, StringComparison.Ordinal)
@@ -234,6 +239,7 @@ internal sealed class ReadQuery
                 CROSS JOIN site_access sa
                 JOIN {qualifier}"{table}" r ON r."SiteId" = t."SiteId"
                 /*ITEMS_JOIN*/
+                /*LINKED_JOINS*/
                 WHERE {scope} /*VIEW_WHERE*/
                 {paging}
             )

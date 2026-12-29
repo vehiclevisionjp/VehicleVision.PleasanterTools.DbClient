@@ -16,15 +16,22 @@ internal sealed class LinkTitles
     private readonly HashSet<string> display;
     private readonly Dictionary<long, string> siteParameters;
     private readonly List<Site> sites = [];
+    private readonly IReadOnlyDictionary<string, LinkedField> joinedFields;
+    private readonly Dictionary<(string Source, long Site), string> joinedAliases;
+    private readonly Dictionary<string, FieldPlan> joinedPlans = new(StringComparer.Ordinal);
 
     public LinkTitles(PleasanterDbms dbms, IReadOnlyDictionary<string, SavedLink> links,
-        IEnumerable<string> display, IEnumerable<string> sorts)
+        IEnumerable<string> display, IEnumerable<string> sorts, IReadOnlyDictionary<string, LinkedField>? joined = null)
     {
         this.dbms = dbms;
         this.links = links;
         this.display = display.ToHashSet(StringComparer.Ordinal);
+        joinedFields = joined ?? new Dictionary<string, LinkedField>();
+        joinedAliases = joinedFields.Values.Select(field => (field.Source, field.SiteId)).Distinct()
+            .Select((field, index) => (field, alias: $"linked{index}")).ToDictionary(pair => pair.field, pair => pair.alias);
         siteParameters = this.display.Concat(sorts).Distinct(StringComparer.Ordinal)
-            .Where(links.ContainsKey).SelectMany(name => links[name].SiteIds).Distinct().Order()
+            .Where(links.ContainsKey).SelectMany(name => links[name].SiteIds).Concat(joinedFields.Values.Select(field => field.SiteId))
+            .Distinct().Order()
             .Select((id, index) => (id, name: $"@linkSite{index}"))
             .ToDictionary(pair => pair.id, pair => pair.name);
     }
@@ -32,6 +39,8 @@ internal sealed class LinkTitles
     public string SiteParameters => string.Join(", ", siteParameters.Values);
     public bool DisplaysMultiple(string name) => display.Contains(name) && links[name].Multiple;
     public bool Displays(string name) => display.Contains(name);
+    public string Settings(long id) => sites.FirstOrDefault(site => site.Id == id)?.Settings is { Length: > 0 } settings
+        && !string.IsNullOrWhiteSpace(settings) ? settings : "{}";
 
     public IEnumerable<(string Name, DbType Type, object Value)> Parameters(bool context = false)
     {
@@ -55,44 +64,35 @@ internal sealed class LinkTitles
         {
             return;
         }
-        var roles = new List<string>();
-        if (!string.IsNullOrWhiteSpace(settings))
+        try
         {
-            try
-            {
-                using var json = JsonDocument.Parse(settings);
-                var configurations = json.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => p.Value,
-                    StringComparer.OrdinalIgnoreCase);
-                if (HasEntries(configurations.GetValueOrDefault("ServerScripts"))
-                    || HasEntries(configurations.GetValueOrDefault("IntegratedSites")))
-                {
-                    return;
-                }
-                var titleColumns = configurations.GetValueOrDefault("TitleColumns");
-                var columns = titleColumns.ValueKind == JsonValueKind.Array
-                    ? titleColumns.EnumerateArray().Select(column => column.GetString()!).Prepend("Title")
-                    : ["Title"];
-                var access = new ColumnReadAccess(settings, user, dept, groups, mask);
-                foreach (var column in columns.Distinct(StringComparer.OrdinalIgnoreCase))
-                {
-                    if (access.Allows(column, RecordUser.None))
-                    {
-                        continue;
-                    }
-                    var allowed = RecordRoles.Where(role => access.Allows(column, role.Role)).Select(role => role.Name).ToArray();
-                    if (allowed.Length == 0)
-                    {
-                        return;
-                    }
-                    roles.Add("(" + string.Join(" OR ", allowed.Select(role => $"lr.\"{role}\" = @user")) + ")");
-                }
-            }
-            catch (Exception error) when (error is JsonException or InvalidOperationException or ArgumentException)
+            var normalized = string.IsNullOrWhiteSpace(settings) ? "{}" : settings;
+            using var json = JsonDocument.Parse(normalized);
+            var configurations = json.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => p.Value,
+                StringComparer.OrdinalIgnoreCase);
+            if (HasEntries(configurations.GetValueOrDefault("ServerScripts"))
+                || HasEntries(configurations.GetValueOrDefault("IntegratedSites")))
             {
                 return;
             }
+            var titleColumns = configurations.GetValueOrDefault("TitleColumns");
+            var columns = titleColumns.ValueKind == JsonValueKind.Array
+                ? titleColumns.EnumerateArray().Select(column => column.GetString()!).Prepend("Title").ToArray()
+                : ["Title"];
+            var access = new ColumnReadAccess(normalized, user, dept, groups, mask);
+            var targetColumns = configurations.GetValueOrDefault("Columns");
+            var nullable = targetColumns.ValueKind == JsonValueKind.Array ? targetColumns.EnumerateArray()
+                .Where(column => column.ValueKind == JsonValueKind.Object
+                    && Property(column, "Nullable").ValueKind == JsonValueKind.True)
+                .Select(column => Property(column, "ColumnName"))
+                .Where(name => name.ValueKind == JsonValueKind.String)
+                .Select(name => name.GetString()!).ToHashSet(StringComparer.Ordinal) : [];
+            sites.Add(new(id, table, settings, mask, access, columns, nullable));
         }
-        sites.Add(new(id, table, settings, mask, roles));
+        catch (Exception error) when (error is JsonException or InvalidOperationException or ArgumentException)
+        {
+            return;
+        }
     }
 
     public string VisibleItems(string prefix, string principal)
@@ -100,8 +100,10 @@ internal sealed class LinkTitles
         if (sites.Count == 0)
         {
             return $"""
-                , link_items AS (
+                , link_records AS (
                     SELECT "ReferenceId", "SiteId", "Title" FROM {prefix}"Items" WHERE 1 = 0
+                ), link_items AS (
+                    SELECT "ReferenceId", "SiteId", "Title" FROM link_records
                 )
                 """;
         }
@@ -116,22 +118,29 @@ internal sealed class LinkTitles
                     """,
                 _ => $"""CAST(ls."SiteSettings" AS BINARY) = CAST(@linkSettings{index} AS BINARY)"""
             };
-            var id = site.Table == "Issues" ? "IssueId" : "ResultId";
-            var roles = site.Roles.Count == 0 ? "" : $"""
-                 AND EXISTS (
-                    SELECT 1 FROM {prefix}"{site.Table}" lr
-                    WHERE lr."{id}" = li."ReferenceId" AND lr."SiteId" = ls."SiteId"
-                        AND {string.Join(" AND ", site.Roles)}
-                )
-                """;
             return $"""
                 (ls."SiteId" = {siteParameters[site.Id]} AND ls."ReferenceType" = '{site.Table}'
-                 AND ls."PermissionMask" = @linkMask{index} AND {settings}{roles})
+                 AND ls."PermissionMask" = @linkMask{index} AND {settings})
+                """;
+        });
+        var titleRules = sites.Select(site =>
+        {
+            var condition = Allowed(site.Access, site.TitleColumns, "lr");
+            if (condition is null)
+            {
+                return "1 = 0";
+            }
+            var siteMatch = $"""li."SiteId" = {siteParameters[site.Id]}""";
+            return condition == "1 = 1" ? siteMatch : $"""
+                ({siteMatch} AND EXISTS (
+                    SELECT 1 FROM {prefix}"{site.Table}" lr
+                    WHERE lr."{site.IdColumn}" = li."ReferenceId" AND lr."SiteId" = li."SiteId" AND {condition}
+                ))
                 """;
         });
         var materialization = dbms == PleasanterDbms.PostgreSql ? " NOT MATERIALIZED" : "";
         return $"""
-            , link_items AS{materialization} (
+            , link_records AS{materialization} (
                 SELECT li."ReferenceId", li."SiteId", li."Title"
                 FROM {prefix}"Items" li
                 JOIN link_access ls ON ls."SiteId" = li."SiteId" AND ls."ReferenceType" = li."ReferenceType"
@@ -141,6 +150,9 @@ internal sealed class LinkTitles
                         WHERE a."ReferenceId" = li."ReferenceId" AND (a."PermissionType" & 1) = 1 AND {principal}
                     ))
                     AND ({string.Join(" OR ", siteRules)})
+            ), link_items AS{materialization} (
+                SELECT li."ReferenceId", li."SiteId", li."Title" FROM link_records li
+                WHERE ({string.Join(" OR ", titleRules)})
             )
             """;
     }
@@ -148,6 +160,89 @@ internal sealed class LinkTitles
     public string? Sort(string name) => links.TryGetValue(name, out var link)
         ? $"(SELECT lt.\"Title\" FROM link_items lt WHERE {Target(link, $"r.\"{name}\"")})"
         : null;
+
+    public void AuthorizeSource(ColumnReadAccess sourceAccess)
+    {
+        foreach (var field in joinedFields.Values)
+        {
+            var site = sites.FirstOrDefault(site => site.Id == field.SiteId);
+            if (site is null)
+            {
+                continue;
+            }
+            if (!field.Supports(site.Table == "Issues" ? PleasanterTable.Issues : PleasanterTable.Results))
+            {
+                throw new NotSupportedException($"リンク先のテーブルに項目がありません: {field.Name}");
+            }
+            var alias = joinedAliases[(field.Source, field.SiteId)];
+            var targetColumns = field.Storage.Name == "Title" ? site.TitleColumns
+                : field.Storage.StorageColumns().Select(column => column.Name).Prepend(field.Storage.Name);
+            var source = Allowed(sourceAccess, [field.Source, field.Name], "r");
+            var target = Allowed(site.Access, targetColumns, alias);
+            if (source is not null && target is not null)
+            {
+                joinedPlans[field.Name] = new(field, site, alias,
+                    $"""{alias}."{site.IdColumn}" IS NOT NULL AND {source} AND {target}""");
+            }
+        }
+    }
+
+    public IEnumerable<(PleasanterTable Table, ExtendedColumn Column)> StorageColumns() => joinedPlans.Values
+        .SelectMany(plan => plan.Field.Storage.StorageColumns().Select(column =>
+            (plan.Site.Table == "Issues" ? PleasanterTable.Issues : PleasanterTable.Results, column)));
+
+    public IEnumerable<string> NullableNumbers() => joinedPlans.Values
+        .Where(plan => plan.Field.Storage.Kind == "Num" && plan.Site.NullableNumbers.Contains(plan.Field.Storage.Name))
+        .Select(plan => plan.Field.Name);
+
+    public string Joins(string prefix) => string.Join(" ", joinedPlans.Values.DistinctBy(plan => plan.Alias).Select(plan =>
+        $"""
+        LEFT JOIN {prefix}"{plan.Site.Table}" {plan.Alias}
+            ON {plan.Alias}."SiteId" = {siteParameters[plan.Site.Id]}
+            AND {plan.Alias}."{plan.Site.IdColumn}" = {AsId($"r.\"{plan.Field.Source}\"")}
+            AND EXISTS (SELECT 1 FROM link_records lr WHERE lr."SiteId" = {plan.Alias}."SiteId"
+                AND lr."ReferenceId" = {plan.Alias}."{plan.Site.IdColumn}")
+            AND EXISTS (SELECT 1 FROM {prefix}"Links" le WHERE le."SourceId" = @site
+                AND le."DestinationId" = {plan.Alias}."SiteId")
+        """));
+
+    public string FieldVisible(string name) => joinedPlans.TryGetValue(name, out var plan) ? plan.Visible : "1 = 0";
+
+    public string ProjectedValue(string name) => joinedPlans.ContainsKey(name)
+        ? $"CASE WHEN {FieldVisible(name)} THEN {FieldValue(name)} END"
+        : "NULL";
+
+    public string FieldValue(string name)
+    {
+        if (!joinedPlans.TryGetValue(name, out var plan))
+        {
+            return "NULL";
+        }
+        return plan.Field.Storage.Name == "RemainingWorkValue"
+            ? $"""{plan.Alias}."WorkValue" * (1 - {plan.Alias}."ProgressRate" / 100.0)"""
+            : $"""{plan.Alias}."{plan.Field.Storage.Name}" """.TrimEnd();
+    }
+
+    public string VisibilityAlias(string name) => $"Visible:{name}";
+
+    private static string? Allowed(ColumnReadAccess access, IEnumerable<string> columns, string alias)
+    {
+        var conditions = new List<string>();
+        foreach (var column in columns.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (access.Allows(column, RecordUser.None))
+            {
+                continue;
+            }
+            var roles = RecordRoles.Where(role => access.Allows(column, role.Role)).ToArray();
+            if (roles.Length == 0)
+            {
+                return null;
+            }
+            conditions.Add("(" + string.Join(" OR ", roles.Select(role => $"""{alias}."{role.Name}" = @user""")) + ")");
+        }
+        return conditions.Count == 0 ? "1 = 1" : string.Join(" AND ", conditions);
+    }
 
     public string? Display(string name)
     {
@@ -237,6 +332,14 @@ internal sealed class LinkTitles
         _ => true
     };
 
-    private sealed record Site(long Id, string Table, string Settings, long Mask, IReadOnlyList<string> Roles);
+    private static JsonElement Property(JsonElement item, string name) => item.EnumerateObject()
+        .FirstOrDefault(property => property.Name.Equals(name, StringComparison.OrdinalIgnoreCase)).Value;
+
+    private sealed record Site(long Id, string Table, string Settings, long Mask, ColumnReadAccess Access,
+        IReadOnlyList<string> TitleColumns, IReadOnlySet<string> NullableNumbers)
+    {
+        public string IdColumn => Table == "Issues" ? "IssueId" : "ResultId";
+    }
+    private sealed record FieldPlan(LinkedField Field, Site Site, string Alias, string Visible);
     private sealed record Selection(int Position, string Text);
 }
