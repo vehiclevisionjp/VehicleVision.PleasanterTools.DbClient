@@ -108,9 +108,14 @@ internal sealed partial class ExtendedColumn
     public static SiteColumns ReadSettings(string siteSettings)
     {
         using var json = JsonDocument.Parse(siteSettings);
+        return ReadSettings(json.RootElement);
+    }
+
+    internal static SiteColumns ReadSettings(JsonElement siteSettings)
+    {
         var enabled = new HashSet<string>(StringComparer.Ordinal);
         var numericSettings = new Dictionary<string, NumericColumnSettings>(StringComparer.Ordinal);
-        foreach (var property in json.RootElement.EnumerateObject())
+        foreach (var property in siteSettings.EnumerateObject())
         {
             if (property.Name.Equals("EditorColumnHash", StringComparison.OrdinalIgnoreCase)
                 && property.Value.ValueKind == JsonValueKind.Object)
@@ -167,15 +172,16 @@ internal sealed partial class ExtendedColumn
 
     public static IReadOnlyDictionary<string, object?> ReadFields(
         DbDataReader reader, IReadOnlyList<ExtendedColumn> fields, SiteColumns settings, RecordTimeConverter times,
-        ColumnReadAccess access, RecordUser recordUsers, int firstOrdinal, bool savedGrid = false, LinkTitles? linkTitles = null)
+        ColumnReadAccess access, RecordUser recordUsers, int firstOrdinal, bool savedGrid = false, LinkTitles? linkTitles = null,
+        RecordUser? currentRecordUsers = null)
     {
         var values = new Dictionary<string, object?>(StringComparer.Ordinal);
         for (var index = 0; index < fields.Count; index++)
         {
             var field = fields[index];
-            if ((savedGrid || settings.Enabled.Contains(field.Name)) && access.Allows(field.Name, recordUsers)
+            if ((savedGrid || settings.Enabled.Contains(field.Name)) && Visible(field.Name)
                 && (field.Name != "RemainingWorkValue"
-                    || (access.Allows("WorkValue", recordUsers) && access.Allows("ProgressRate", recordUsers))))
+                    || (Visible("WorkValue") && Visible("ProgressRate"))))
             {
                 var ordinal = index + firstOrdinal;
                 if (field.Joined is not null)
@@ -208,6 +214,8 @@ internal sealed partial class ExtendedColumn
         }
 
         return new ReadOnlyDictionary<string, object?>(values);
+
+        bool Visible(string name) => access.Allows(name, recordUsers, currentRecordUsers);
     }
 
     private object?[] ReadJoinedValues(string json, RecordTimeConverter times)

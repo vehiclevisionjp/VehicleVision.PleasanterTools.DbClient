@@ -97,7 +97,26 @@ var page = await client.ReadViewAsync(
 
 並び順は `Sorts` の指定順です。標準 API と同様に、未指定の更新日時とレコード ID を降順で補います。続きは同じ条件で `NextOffset` を渡してください。ケース比較や文字列順の結果は接続先 DB の照合順序に従います。タイトルの並び替えには `Items.ReferenceId` と `Items.Title` の SELECT 権限が必要です。
 
-条件列は利用者が全レコードで読める項目に限ります。OR や否定を含む条件に閲覧できない列がある場合は一覧取得を拒否します。リンク先の項目や全文検索は保存済みビューから指定できます。任意の API `View` JSON を送る場合は標準 API を使ってください。 [Pleasanter の列フィルタとソート](https://www.pleasanter.org/ja/manual/developers-guide/json-data-layout/api-view/)
+条件列は利用者が全レコードで読める項目に限ります。OR や否定を含む条件に閲覧できない列がある場合は一覧取得を拒否します。リンク先の項目や全文検索は、保存済みビューまたは `ReadViewJsonAsync` から指定できます。 [Pleasanter の列フィルタとソート](https://www.pleasanter.org/ja/manual/developers-guide/json-data-layout/api-view/)
+
+### View JSON を指定した一覧取得
+
+```csharp
+var page = await client.ReadViewJsonAsync(
+    new PleasanterUser(TenantId: 1, UserId: 42), siteId: 12345, viewJson: """
+    {
+      "GridColumns": ["ResultId", "Title", "Status"],
+      "ColumnFilterHash": {"Status": [100, 200]},
+      "ColumnSorterHash": {"Title": "asc"}
+    }
+    """);
+```
+
+標準 API のリクエストから `View` の内容だけを渡します。使用できるプロパティは `ColumnFilterHash`、`ColumnFilterSearchTypes`、`ColumnFilterNegatives`、`ColumnSorterHash`、`GridColumns`、`Search`、および `Incomplete`、`Own`、`NearCompletionTime`、`Delay`、`Overdue` です。指定に応じて `NextOffset` と `includeTotalCount` を使えます。
+
+`savedViewId` を指定すると、閲覧可能な保存済みビューと組み合わせられます。リクエストと同じ名前の列条件や OR・AND グループを置き換え、残る保存済み条件は元の検索方式・否定と共に適用します。ソートはリクエストの順を先に適用し、重複しない保存済みのソートを続けます。リクエストに表示列または空白以外の検索語を指定すると、それぞれ保存済み設定を置き換えます。簡易フィルタはどちらかが有効なら適用します。同じ簡易フィルタが両方にある場合はリクエストの否定設定を使います。
+
+結果は DbClient の `PleasanterPage` 形式です。応答形式の指定、セッションの引き継ぎ、任意 SQL・スクリプトなどの未対応プロパティや解釈できない値はエラーになります。表示列の省略時は保存済みビューまたはサイトの一覧設定を使います。リクエストで追加項目を表示するには、サイトの設定で有効にしてください。 [Pleasanter の View 仕様](https://www.pleasanter.org/ja/manual/developers-guide/json-data-layout/api-view/)
 
 ### 保存済みビュー
 
@@ -203,6 +222,21 @@ var page = await client.ReadFormattedPageAsync(
 - 数値の `Value` と `DisplayValue` は、既存の型付き `Fields` が丸められる場合も保存時の精度を返します。`Culture` に日付・数値の表示に使うカルチャを指定できます。空の日付の `Item` と日付項目の `Value` は標準 API と同じ既定日を返し、型付き `Fields` では `null` を維持します。`ApiData` の日時型はオフセットなしです。UTC の日時に標準 API が付ける `Z` はサーバーの設定により異なります。
 - 静的な選択肢の表示に対応します。リンク先項目は保存済みビューの権限適用済みの値を使い、リンクや動的な選択肢の表示名を、この形式指定だけで取得することはできません。管理者・担当者・作成者・更新者を表示名で返す場合、接続の読取り用ロールに `Users.Name` の SELECT 権限が必要です。
 - 閲覧権限のない列は形式に関わらず省略します。 [Pleasanter の ApiDataType](https://www.pleasanter.org/ja/manual/developers-guide/json-data-layout/api-view/api-view-apidatatype/)
+
+## 変更履歴の取得
+
+```csharp
+var versions = await client.ReadRecordHistoryAsync(
+    new PleasanterUser(verifiedTenantId, verifiedUserId),
+    siteId, recordId, PleasanterHistoryMode.NormalAndHistory,
+    columns: ["ClassA", "NumA"], cancellationToken: cancellationToken);
+```
+
+`ReadRecordHistoryAsync` は個別レコード、`ReadHistoryAsync` はサイト内の変更履歴を取得します。`History` は過去版、`NormalAndHistory` は現行版と過去版を返します。各行は `IsCurrent` で現行版かどうかを示します。並び順は更新日時、レコード ID、版番号の降順です。続きは `NextOffset` を渡してください。閲覧できる現行レコードに過去版がなければ `History` は空のページを返します。 [標準 API のテーブル種類](https://pleasanter.org/ja/manual/developers-guide/script/script-api/script-api-get/)
+
+履歴を取得するには、現在も同じサイト内の現行レコードが閲覧できる必要があります。個別取得はレコード単位の読取り権限でも利用できます。一覧にはサイトの読取り権限が必要です。対象が見つからない場合や閲覧できない場合は `NotFound` を返します。項目の判定に担当者などのレコード内の利用者が関わる場合は、現行版と該当する過去版の両方で許可される項目を返します。履歴の復元や削除済みのレコードの取得は対象外です。
+
+DB の読取り用ロールには、現行テーブルの ID、サイト ID、版番号、担当者などの権限判定に使う列と、`Issues_history` または `Results_history` の対応する列・出力項目の SELECT 権限が必要です。
 
 参照（2026-12-28） [Pleasanter のアクセス制御](https://pleasanter.org/ja/manual/users-guide/access-control/access-controls/) · [SQL Server のスナップショット設定](https://learn.microsoft.com/en-us/sql/t-sql/statements/alter-database-transact-sql-set-options) · [SQL Server の CURRENT_TIMEZONE_ID](https://learn.microsoft.com/en-us/sql/t-sql/functions/current-timezone-id-transact-sql) · [PostgreSQL のタイムゾーン設定](https://www.postgresql.org/docs/current/runtime-config-client.html)
 
