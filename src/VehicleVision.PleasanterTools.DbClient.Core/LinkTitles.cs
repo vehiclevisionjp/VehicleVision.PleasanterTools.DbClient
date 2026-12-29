@@ -17,7 +17,9 @@ internal sealed class LinkTitles
     private readonly Dictionary<long, string> siteParameters;
     private readonly List<Site> sites = [];
     private readonly IReadOnlyDictionary<string, LinkedField> joinedFields;
-    private readonly Dictionary<(string Source, long Site), string> joinedAliases;
+    private readonly Dictionary<string, int> fieldOrdinals;
+    private readonly Dictionary<(string Parent, string Column, long Site), string> joinedAliases = [];
+    private readonly Dictionary<string, JoinStep> joinedSteps = new(StringComparer.Ordinal);
     private readonly Dictionary<string, FieldPlan> joinedPlans = new(StringComparer.Ordinal);
 
     public LinkTitles(PleasanterDbms dbms, IReadOnlyDictionary<string, SavedLink> links,
@@ -27,10 +29,11 @@ internal sealed class LinkTitles
         this.links = links;
         this.display = display.ToHashSet(StringComparer.Ordinal);
         joinedFields = joined ?? new Dictionary<string, LinkedField>();
-        joinedAliases = joinedFields.Values.Select(field => (field.Source, field.SiteId)).Distinct()
-            .Select((field, index) => (field, alias: $"linked{index}")).ToDictionary(pair => pair.field, pair => pair.alias);
+        fieldOrdinals = joinedFields.Keys.Select((name, index) => (name, index))
+            .ToDictionary(field => field.name, field => field.index, StringComparer.Ordinal);
         siteParameters = this.display.Concat(sorts).Distinct(StringComparer.Ordinal)
-            .Where(links.ContainsKey).SelectMany(name => links[name].SiteIds).Concat(joinedFields.Values.Select(field => field.SiteId))
+            .Where(links.ContainsKey).SelectMany(name => links[name].SiteIds)
+            .Concat(joinedFields.Values.SelectMany(field => field.Path.Select(hop => hop.SiteId)))
             .Distinct().Order()
             .Select((id, index) => (id, name: $"@linkSite{index}"))
             .ToDictionary(pair => pair.id, pair => pair.name);
@@ -87,7 +90,7 @@ internal sealed class LinkTitles
                 .Select(column => Property(column, "ColumnName"))
                 .Where(name => name.ValueKind == JsonValueKind.String)
                 .Select(name => name.GetString()!).ToHashSet(StringComparer.Ordinal) : [];
-            sites.Add(new(id, table, settings, mask, access, columns, nullable));
+            sites.Add(new(id, table, settings, mask, access, columns, nullable, SavedView.ReadLinks(json.RootElement)));
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException or ArgumentException)
         {
@@ -165,45 +168,79 @@ internal sealed class LinkTitles
     {
         foreach (var field in joinedFields.Values)
         {
-            var site = sites.FirstOrDefault(site => site.Id == field.SiteId);
-            if (site is null)
+            var source = Allowed(sourceAccess, [field.Name], "r");
+            if (source is null || PlanPath(field, sourceAccess) is not { } path)
             {
                 continue;
             }
-            if (!field.Supports(site.Table == "Issues" ? PleasanterTable.Issues : PleasanterTable.Results))
+            var last = path[^1];
+            var site = last.Site;
+            if (!field.Supports(site.Kind))
             {
                 throw new NotSupportedException($"リンク先のテーブルに項目がありません: {field.Name}");
             }
-            var alias = joinedAliases[(field.Source, field.SiteId)];
             var targetColumns = field.Storage.Name == "Title" ? site.TitleColumns
                 : field.Storage.StorageColumns().Select(column => column.Name).Prepend(field.Storage.Name);
-            var source = Allowed(sourceAccess, [field.Source, field.Name], "r");
-            var target = Allowed(site.Access, targetColumns, alias);
-            if (source is not null && target is not null)
+            var target = Allowed(site.Access, targetColumns, last.Alias);
+            if (target is not null)
             {
-                joinedPlans[field.Name] = new(field, site, alias,
-                    $"""{alias}."{site.IdColumn}" IS NOT NULL AND {source} AND {target}""");
+                foreach (var step in path)
+                {
+                    joinedSteps.TryAdd(step.Alias, step);
+                }
+                joinedPlans[field.Name] = new(field, site, last.Alias,
+                    $"""{last.Alias}."{site.IdColumn}" IS NOT NULL AND {source} AND {target}""");
             }
         }
     }
 
+    private List<JoinStep>? PlanPath(LinkedField field, ColumnReadAccess sourceAccess)
+    {
+        var path = new List<JoinStep>(field.Path.Count);
+        var parentAlias = "r";
+        Site? parent = null;
+        foreach (var hop in field.Path)
+        {
+            var target = sites.FirstOrDefault(site => site.Id == hop.SiteId);
+            var access = Allowed(parent?.Access ?? sourceAccess, [hop.Column.Name], parentAlias);
+            if (target is null || access is null || !hop.IsConfigured(parent?.Links ?? links))
+            {
+                return null;
+            }
+            var key = (parentAlias, hop.Column.Name, hop.SiteId);
+            if (!joinedAliases.TryGetValue(key, out var alias))
+            {
+                alias = $"linked{joinedAliases.Count}";
+                joinedAliases.Add(key, alias);
+            }
+            path.Add(new(alias, target, parentAlias, parent, hop.Column, access));
+            parent = target;
+            parentAlias = alias;
+        }
+        return path;
+    }
+
     public IEnumerable<(PleasanterTable Table, ExtendedColumn Column)> StorageColumns() => joinedPlans.Values
         .SelectMany(plan => plan.Field.Storage.StorageColumns().Select(column =>
-            (plan.Site.Table == "Issues" ? PleasanterTable.Issues : PleasanterTable.Results, column)));
+            (plan.Site.Kind, column)))
+        .Concat(joinedSteps.Values.Where(step => step.Parent is not null)
+            .Select(step => (step.Parent!.Kind, step.Column)));
 
     public IEnumerable<string> NullableNumbers() => joinedPlans.Values
         .Where(plan => plan.Field.Storage.Kind == "Num" && plan.Site.NullableNumbers.Contains(plan.Field.Storage.Name))
         .Select(plan => plan.Field.Name);
 
-    public string Joins(string prefix) => string.Join(" ", joinedPlans.Values.DistinctBy(plan => plan.Alias).Select(plan =>
+    public string Joins(string prefix) => string.Join(" ", joinedSteps.Values.Select(step =>
         $"""
-        LEFT JOIN {prefix}"{plan.Site.Table}" {plan.Alias}
-            ON {plan.Alias}."SiteId" = {siteParameters[plan.Site.Id]}
-            AND {plan.Alias}."{plan.Site.IdColumn}" = {AsId($"r.\"{plan.Field.Source}\"")}
-            AND EXISTS (SELECT 1 FROM link_records lr WHERE lr."SiteId" = {plan.Alias}."SiteId"
-                AND lr."ReferenceId" = {plan.Alias}."{plan.Site.IdColumn}")
-            AND EXISTS (SELECT 1 FROM {prefix}"Links" le WHERE le."SourceId" = @site
-                AND le."DestinationId" = {plan.Alias}."SiteId")
+        LEFT JOIN {prefix}"{step.Site.Table}" {step.Alias}
+            ON {step.Alias}."SiteId" = {siteParameters[step.Site.Id]}
+            AND {step.Alias}."{step.Site.IdColumn}" = {AsId($"""{step.ParentAlias}."{step.Column.Name}" """.TrimEnd())}
+            AND {step.Access}
+            AND EXISTS (SELECT 1 FROM link_records lr WHERE lr."SiteId" = {step.Alias}."SiteId"
+                AND lr."ReferenceId" = {step.Alias}."{step.Site.IdColumn}")
+            AND EXISTS (SELECT 1 FROM {prefix}"Links" le
+                WHERE le."SourceId" = {(step.Parent is null ? "@site" : siteParameters[step.Parent.Id])}
+                AND le."DestinationId" = {step.Alias}."SiteId")
         """));
 
     public string FieldVisible(string name) => joinedPlans.TryGetValue(name, out var plan) ? plan.Visible : "1 = 0";
@@ -223,7 +260,9 @@ internal sealed class LinkTitles
             : $"""{plan.Alias}."{plan.Field.Storage.Name}" """.TrimEnd();
     }
 
-    public string VisibilityAlias(string name) => $"Visible:{name}";
+    public string FieldAlias(string name) => $"LinkedField{fieldOrdinals[name]}";
+
+    public string VisibilityAlias(string name) => $"LinkedVisible{fieldOrdinals[name]}";
 
     private static string? Allowed(ColumnReadAccess access, IEnumerable<string> columns, string alias)
     {
@@ -336,10 +375,12 @@ internal sealed class LinkTitles
         .FirstOrDefault(property => property.Name.Equals(name, StringComparison.OrdinalIgnoreCase)).Value;
 
     private sealed record Site(long Id, string Table, string Settings, long Mask, ColumnReadAccess Access,
-        IReadOnlyList<string> TitleColumns, IReadOnlySet<string> NullableNumbers)
+        IReadOnlyList<string> TitleColumns, IReadOnlySet<string> NullableNumbers, IReadOnlyDictionary<string, SavedLink> Links)
     {
         public string IdColumn => Table == "Issues" ? "IssueId" : "ResultId";
+        public PleasanterTable Kind => Table == "Issues" ? PleasanterTable.Issues : PleasanterTable.Results;
     }
     private sealed record FieldPlan(LinkedField Field, Site Site, string Alias, string Visible);
+    private sealed record JoinStep(string Alias, Site Site, string ParentAlias, Site? Parent, ExtendedColumn Column, string Access);
     private sealed record Selection(int Position, string Text);
 }

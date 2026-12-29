@@ -62,7 +62,7 @@ internal sealed partial class ExtendedColumn
         ? "r.\"WorkValue\" * (1 - r.\"ProgressRate\" / 100.0) AS \"RemainingWorkValue\""
         : $"r.\"{Name}\"";
 
-    internal IEnumerable<ExtendedColumn> StorageColumns() => Joined is { } joined ? [Parse(joined.Source)]
+    internal IEnumerable<ExtendedColumn> StorageColumns() => Joined is { } joined ? [joined.Source]
         : Name == "RemainingWorkValue" ? [new("WorkValue", "Num"), new("ProgressRate", "Num")] : [this];
 
     [GeneratedRegex(@"\A(Class|Num|Date|Description|Check)(?:[A-Z]|(?!000)[0-9]{3}|[1-9][0-9]{3})\z")]
