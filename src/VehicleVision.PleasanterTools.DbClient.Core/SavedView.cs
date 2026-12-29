@@ -120,7 +120,7 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
         ? ["IssueId", "StartTime", "CompletionTime", "WorkValue", "ProgressRate", "RemainingWorkValue", "Status", "Manager", "Owner"]
         : ["ResultId", "Status", "Manager", "Owner"];
 
-    private static IReadOnlyDictionary<string, SavedLink> ReadLinks(JsonElement settings)
+    internal static IReadOnlyDictionary<string, SavedLink> ReadLinks(JsonElement settings)
     {
         var links = new Dictionary<string, HashSet<long>>(StringComparer.Ordinal);
         foreach (var link in Array(Property(settings, "Links")))

@@ -71,7 +71,7 @@ internal sealed class ReadQuery
         var titles = view?.LinkTitles;
         var projection = fields is { Count: > 0 }
             ? ", " + string.Join(", ", fields.Select(field => field.Joined is not null
-                ? $"""{titles!.ProjectedValue(field.Name)} AS "{field.Name}" """
+                ? $"""{titles!.ProjectedValue(field.Name)} AS "{titles.FieldAlias(field.Name)}" """
                 : titles?.Display(field.Name) ?? field.SqlProjection))
                 + string.Concat(fields.Where(field => field.Joined is not null).Select(field =>
                     $""", CASE WHEN {titles!.FieldVisible(field.Name)} THEN 1 ELSE 0 END AS "{titles.VisibilityAlias(field.Name)}" """))
