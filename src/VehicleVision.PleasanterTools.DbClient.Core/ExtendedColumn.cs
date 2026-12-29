@@ -43,6 +43,25 @@ internal sealed partial class ExtendedColumn
 
     internal static ExtendedColumn FromAttachment(string name) => new(name, "Attachments");
 
+    internal static bool ContainsCurrentAttachment(string json, Guid guid)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return false;
+        }
+
+        try
+        {
+            var attachments = JsonSerializer.Deserialize<AttachmentMetadata?[]>(json, AttachmentJson);
+            return attachments?.Any(item => item is { Deleted: not true }
+                && Guid.TryParseExact(item.Guid, "N", out var id) && id == guid) == true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
     internal static ExtendedColumn FromJoined(LinkedField field) => new(field.Name, field.Storage.Kind, joined: field);
 
     internal static ExtendedColumn ParseGridColumn(PleasanterTable table, string name, bool link = false)

@@ -41,6 +41,14 @@ public sealed record PleasanterPage(IReadOnlyList<PleasanterRecord> Records, lon
     public long? TotalCount { get; init; }
 }
 
+/// <summary>保存済みビューの簡易フィルタに使う Pleasanter General.json の値。</summary>
+public sealed record PleasanterQuickFilterOptions
+{
+    public int CompletionCode { get; init; } = 900;
+    public int NearCompletionTimeBeforeDays { get; init; } = 7;
+    public int NearCompletionTimeAfterDays { get; init; } = 7;
+}
+
 /// <summary>Pleasanter の通常テーブルを読み取り専用で参照する。</summary>
 /// <param name="dbms">接続先の種類。</param>
 /// <param name="createConnection">開いていない読み取り専用接続を毎回生成する関数。</param>
@@ -48,7 +56,7 @@ public sealed record PleasanterPage(IReadOnlyList<PleasanterRecord> Records, lon
 /// <param name="schema">省略時は PostgreSQL で public、SQL Server で dbo、MySQL で接続の既定データベース。</param>
 /// <param name="databaseTimeZone">DB のタイムゾーンを明示する場合に指定する。省略時は DB から取得する。</param>
 /// <param name="storedTimeZone">保存時刻のタイムゾーンが DB のタイムゾーンと異なる場合に指定する。</param>
-public sealed class PleasanterDbClient(
+public sealed partial class PleasanterDbClient(
     PleasanterDbms dbms,
     Func<DbConnection> createConnection,
     IEnumerable<PleasanterSite> allowedSites,
@@ -66,6 +74,7 @@ public sealed class PleasanterDbClient(
 
     private readonly ReadQuery query = new(dbms, schema, readDatabaseTimeZone: databaseTimeZone is null);
     private readonly ConcurrentDictionary<PleasanterTable, Dictionary<string, string>> columnTypes = new();
+    private readonly ConcurrentDictionary<PleasanterTable, Dictionary<string, string>> readableColumnTypes = new();
     private int relativeDateMinimumTimeMilliseconds = 3;
 
     /// <summary>保存済みビューの全文検索に添付本文を含める。Pleasanter の SearchDocuments と合わせる。</summary>
@@ -73,6 +82,9 @@ public sealed class PleasanterDbClient(
 
     /// <summary>保存済みビューのリンク項目に、閲覧可能なリンク先の表示名を使う。</summary>
     public bool DisplayLinkTitles { get; init; }
+
+    /// <summary>Pleasanter の完了コードと「期限が近い」の既定日数を変更した環境で指定する。</summary>
+    public PleasanterQuickFilterOptions QuickFilterOptions { get; init; } = new();
 
     /// <summary>保存済みビューの相対日付に適用する Pleasanter の Rds.MinimumTime。既定値は 3 ミリ秒。</summary>
     public int RelativeDateMinimumTimeMilliseconds
@@ -292,7 +304,7 @@ public sealed class PleasanterDbClient(
             if (savedViewId is int viewId)
             {
                 savedView = SavedView.Load(settings, table, viewId, user.UserId, department, groups, userZone,
-                    DateTimeOffset.UtcNow, RelativeDateMinimumTimeMilliseconds);
+                    DateTimeOffset.UtcNow, RelativeDateMinimumTimeMilliseconds, QuickFilterOptions);
                 if (savedView is null)
                 {
                     return NotFound;
@@ -480,9 +492,11 @@ public sealed class PleasanterDbClient(
     }
 
     private async Task<Dictionary<string, string>> GetColumnTypesAsync(
-        DbConnection connection, PleasanterTable table, CancellationToken cancellationToken)
+        DbConnection connection, PleasanterTable table, CancellationToken cancellationToken, bool requireReadAccess = false)
     {
-        if (columnTypes.TryGetValue(table, out var types))
+        var permissionFilter = requireReadAccess ? query.ColumnReadPermissionFilter : "";
+        var cache = permissionFilter.Length == 0 ? columnTypes : readableColumnTypes;
+        if (cache.TryGetValue(table, out var types))
         {
             return types;
         }
@@ -492,7 +506,7 @@ public sealed class PleasanterDbClient(
         command.CommandText = $"""
             SELECT COLUMN_NAME, DATA_TYPE
             FROM INFORMATION_SCHEMA.COLUMNS
-            WHERE TABLE_SCHEMA = {scope} AND TABLE_NAME = @table
+            WHERE TABLE_SCHEMA = {scope} AND TABLE_NAME = @table{permissionFilter}
             """;
         if (query.Schema is not null)
         {
@@ -507,7 +521,7 @@ public sealed class PleasanterDbClient(
             types.Add(reader.GetString(0), reader.GetString(1));
         }
 
-        return columnTypes.GetOrAdd(table, types);
+        return cache.GetOrAdd(table, types);
     }
 
     private static void AddParameter(DbCommand command, string name, DbType type, object value)

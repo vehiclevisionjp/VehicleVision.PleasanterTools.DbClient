@@ -12,6 +12,7 @@ public sealed record PleasanterView
     public IReadOnlyList<PleasanterFilterGroup> FilterGroups { get; init; } = [];
     public IReadOnlyList<PleasanterSort> Sorts { get; init; } = [];
     internal SavedSearch? Search { get; init; }
+    internal SavedQuickFilters? QuickFilters { get; init; }
     internal IReadOnlyDictionary<string, SavedLink>? LinkColumns { get; init; }
     internal IReadOnlyDictionary<string, LinkedField> JoinedFields { get; init; } = new Dictionary<string, LinkedField>();
 }
@@ -63,6 +64,7 @@ internal sealed class ViewQuery
     private static readonly JsonSerializerOptions SelectionJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     private readonly string id;
     private readonly SavedSearch? search;
+    private readonly SavedQuickFilters? quickFilters;
     private readonly IReadOnlyDictionary<string, SavedLink>? linkColumns;
     private readonly IReadOnlyDictionary<string, LinkedField> joinedFields;
     private SavedSearch.SearchPlan? searchPlan;
@@ -77,6 +79,7 @@ internal sealed class ViewQuery
     {
         this.dbms = dbms;
         search = view.Search;
+        quickFilters = view.QuickFilters;
         linkColumns = view.LinkColumns;
         joinedFields = view.JoinedFields;
         LinkTitles = linkTitles;
@@ -164,6 +167,7 @@ internal sealed class ViewQuery
 
     public void Authorize(string settings, ColumnReadAccess access, IReadOnlySet<string>? savedGrid = null, bool searchDocuments = false)
     {
+        quickFilters?.Authorize(access);
         var siteColumns = ExtendedColumn.ReadSettings(settings);
         if (searchDocuments && search is { Mode: SavedSearchMode.FullText } && searchPlan is { Values.Length: > 0 })
         {
@@ -259,7 +263,7 @@ internal sealed class ViewQuery
         {
             var index = 0;
             return string.Concat(filters.Select(filter => " AND " + ColumnSql(filter))
-                .Concat(filterGroups.Select(group => " AND " + GroupSql(group)))) + searchPlan?.Predicate;
+                .Concat(filterGroups.Select(group => " AND " + GroupSql(group)))) + quickFilters?.Sql(dbms) + searchPlan?.Predicate;
 
             string GroupSql(PleasanterFilterGroup group) => "(" + string.Join(group.MatchAny ? " OR " : " AND ",
                 group.Filters.Select(ColumnSql).Concat(group.Groups.Select(GroupSql))) + ")";
@@ -323,6 +327,13 @@ internal sealed class ViewQuery
             if (condition.Operator == PleasanterFilterOperator.Between)
             {
                 yield return Parameter($"@viewUpper{index}", kind, condition.UpperValue!, storedZone);
+            }
+        }
+        if (quickFilters is not null)
+        {
+            foreach (var parameter in quickFilters.Parameters())
+            {
+                yield return parameter;
             }
         }
         if (searchPlan is not null)
