@@ -120,7 +120,7 @@ internal sealed partial class ReadQuery
     private sealed record Template(
         string Authorization, string Page, string Source, string Cursor, string CountExpression,
         string ViewContext, string ViewGuard, string ItemsJoin, string AttachmentTable,
-        string DefaultOrder, string SchemaPrefix, Func<string, string> LinkAccess, string AttachmentScope);
+        string DefaultOrder, string SchemaPrefix, Func<string, string> LinkAccess, string AttachmentScope, string RecordContext);
 
     private static Template Build(
         PleasanterDbms dbms, string? schema, string table, string id, bool readDatabaseTimeZone, bool individual)
@@ -213,11 +213,11 @@ internal sealed partial class ReadQuery
             ORDER BY /*INNER_ORDER*/
             {(sqlServer ? "OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY" : "LIMIT @take OFFSET @offset")}
             """;
-        var recordUsers = $"""
-            CASE WHEN r."Manager" = @user THEN {(int)RecordUser.Manager} ELSE 0 END
-                + CASE WHEN r."Owner" = @user THEN {(int)RecordUser.Owner} ELSE 0 END
-                + CASE WHEN r."Creator" = @user THEN {(int)RecordUser.Creator} ELSE 0 END
-                + CASE WHEN r."Updator" = @user THEN {(int)RecordUser.Updator} ELSE 0 END
+        var recordUsers = RecordRoles();
+        var recordContext = $"""
+            p."TimeZone", {zone} AS "DatabaseTimeZone", t."SiteSettings", p."DeptId",
+            (SELECT {groups} FROM membership m) AS "Membership",
+            sa."PermissionMask" & {permissionLimit} AS "ColumnPermissionMask"
             """;
 
         var authorization = $"""
@@ -263,10 +263,7 @@ internal sealed partial class ReadQuery
         var page = $"""
             , page AS (
                 SELECT r."{id}" AS "RecordId", r."Title", r."CreatedTime", r."UpdatedTime",
-                    p."TimeZone", {zone} AS "DatabaseTimeZone", t."SiteSettings", p."DeptId",
-                    (SELECT {groups} FROM membership m) AS "Membership",
-                    sa."PermissionMask" & {permissionLimit} AS "ColumnPermissionMask",
-                    {recordUsers} AS "RecordUsers"/*FIELDS*/
+                    {recordContext}, {recordUsers} AS "RecordUsers"/*FIELDS*/
                 /*PAGE_SOURCE*/
                 {paging}
             )
@@ -332,7 +329,7 @@ internal sealed partial class ReadQuery
             )
             """;
         return new(authorization, page, source, cursor, countExpression, viewContext, viewGuard, itemsJoin,
-            $"{qualifier}\"Binaries\"", $"r.\"{id}\"", qualifier, LinkAccess, attachmentScope);
+            $"{qualifier}\"Binaries\"", $"r.\"{id}\"", qualifier, LinkAccess, attachmentScope, recordContext);
 
         string LinkAccess(string siteParameters) => $"""
             , link_access AS (
