@@ -71,7 +71,7 @@ internal sealed class ViewQuery
         {
             if (joinedFields.TryGetValue(name, out var joinedField))
             {
-                extended.Add(ExtendedColumn.Parse(joinedField.Source));
+                extended.Add(joinedField.Source);
             }
             var kind = joinedFields.GetValueOrDefault(name)?.Storage.Kind ?? StandardKind(table, name);
             if (kind is null)
