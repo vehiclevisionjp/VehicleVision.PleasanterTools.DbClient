@@ -44,6 +44,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           COMMIT: ${{ github.sha }}
+          CODEQL_REQUIRED: ${{ github.event.repository.visibility == 'public' || vars.CODEQL_ENABLED == 'true' }}
         run: |
           # master への push の CI が終わる前に動かしても、検査が揃うまで待つ（失敗が見えたら待たずに止まる）
           $deadline = (Get-Date).AddMinutes(15)
@@ -54,8 +55,13 @@ jobs:
             $pending = @()
             $failed = @()
             foreach ($name in $required) {
-              $latest = $checks.check_runs | Where-Object name -eq $name | Sort-Object started_at -Descending | Select-Object -First 1
-              $ok = if ($name -like 'CodeQL*') { @('success','skipped') } else { @('success') }
+              $latest = $checks.check_runs | Where-Object { $_.name -eq $name -and $_.app.id -eq 15368 } |
+                Sort-Object id -Descending | Select-Object -First 1
+              $ok = if ($name -eq 'Analyze (csharp)' -and $env:CODEQL_REQUIRED -eq 'false') {
+                @('success','skipped')
+              } else {
+                @('success')
+              }
               if (!$latest -or $latest.status -ne 'completed') { $pending += $name }
               elseif ($latest.conclusion -notin $ok) { $failed += $name }
             }
