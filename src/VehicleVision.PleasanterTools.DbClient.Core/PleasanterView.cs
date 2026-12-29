@@ -1,5 +1,6 @@
 using System.Data;
 using System.Globalization;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 
 namespace VehicleVision.PleasanterTools.DbClient;
@@ -8,6 +9,7 @@ namespace VehicleVision.PleasanterTools.DbClient;
 public sealed record PleasanterView
 {
     public IReadOnlyList<PleasanterColumnFilter> Filters { get; init; } = [];
+    public IReadOnlyList<PleasanterFilterGroup> FilterGroups { get; init; } = [];
     public IReadOnlyList<PleasanterSort> Sorts { get; init; } = [];
     internal SavedSearch? Search { get; init; }
     internal IReadOnlyDictionary<string, SavedLink>? LinkColumns { get; init; }
@@ -15,16 +17,35 @@ public sealed record PleasanterView
 }
 
 /// <summary>同じ列に対し、いずれかの値条件に一致するレコードを取得する。</summary>
-public sealed record PleasanterColumnFilter(string Column, IReadOnlyList<PleasanterFilterValue> AnyOf);
+public sealed record PleasanterColumnFilter(string Column, IReadOnlyList<PleasanterFilterValue> AnyOf)
+{
+    public bool Negated { get; init; }
+}
 
-public enum PleasanterFilterOperator { Equal, StartsWith, Contains, AtLeast, AtMost, Between }
+/// <summary>列条件と下位グループを AND または OR で結合する。</summary>
+public sealed record PleasanterFilterGroup(bool MatchAny, IReadOnlyList<PleasanterColumnFilter> Filters)
+{
+    public IReadOnlyList<PleasanterFilterGroup> Groups { get; init; } = [];
+}
+
+public enum PleasanterFilterOperator { Equal, StartsWith, Contains, AtLeast, AtMost, Between, IsBlank, ContainsSelection }
 
 internal enum LinkBlankMatch { None, EmptyString, EmptySelection }
 
 /// <summary>Between の Value と UpperValue は範囲の両端を含む。</summary>
 public sealed record PleasanterFilterValue(PleasanterFilterOperator Operator, object Value, object? UpperValue = null)
 {
+    public static PleasanterFilterValue Blank { get; } = new(PleasanterFilterOperator.IsBlank, "");
+
+    /// <summary>複数選択項目の値と選択順がすべて一致する条件を作る。</summary>
+    public static PleasanterFilterValue ExactSelections(params string[] values)
+    {
+        ArgumentNullException.ThrowIfNull(values);
+        return values.Length == 0 ? Blank with { SelectionArray = true }
+            : new(PleasanterFilterOperator.Equal, ViewQuery.EncodeSelection(values)) { SelectionArray = true };
+    }
     internal LinkBlankMatch LinkBlank { get; init; }
+    internal bool SelectionArray { get; init; }
 }
 
 public sealed record PleasanterSort(string Column, bool Descending = false);
@@ -34,9 +55,12 @@ internal sealed class ViewQuery
     private readonly PleasanterDbms dbms;
     private readonly List<(string Kind, PleasanterFilterValue Condition)> conditions = [];
     private readonly PleasanterColumnFilter[] filters;
+    private readonly PleasanterFilterGroup[] filterGroups;
     private readonly PleasanterSort[] sorts;
     private readonly Dictionary<string, string> kinds = new(StringComparer.Ordinal);
     private readonly HashSet<string> nullableNumbers = new(StringComparer.Ordinal);
+    private readonly HashSet<string> multipleChoices = new(StringComparer.Ordinal);
+    private static readonly JsonSerializerOptions SelectionJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     private readonly string id;
     private readonly SavedSearch? search;
     private readonly IReadOnlyDictionary<string, SavedLink>? linkColumns;
@@ -59,15 +83,17 @@ internal sealed class ViewQuery
         searchPlan = search?.Compile(dbms);
         id = table == PleasanterTable.Issues ? "IssueId" : "ResultId";
         filters = view.Filters.Select(filter => filter with { AnyOf = filter.AnyOf.ToArray() }).ToArray();
+        filterGroups = view.FilterGroups.Select(group => Snapshot(group, 1)).ToArray();
+        var allFilters = filters.Concat(filterGroups.SelectMany(Leaves)).ToArray();
         var requestedSorts = view.Sorts.ToArray();
         if (requestedSorts.Length > 16 || requestedSorts.Select(sort => sort.Column).Distinct().Count() != requestedSorts.Length
-            || filters.Length > 32 || filters.Any(filter => filter.AnyOf.Count == 0) || filters.Sum(filter => filter.AnyOf.Count) > 128)
+            || allFilters.Length > 32 || allFilters.Any(filter => filter.AnyOf.Count == 0) || allFilters.Sum(filter => filter.AnyOf.Count) > 128)
         {
             throw new ArgumentException("フィルタの数または並び順の指定が無効です。", nameof(view));
         }
 
         var extended = new List<ExtendedColumn>();
-        foreach (var name in filters.Select(filter => filter.Column).Concat(requestedSorts.Select(sort => sort.Column)).Distinct())
+        foreach (var name in allFilters.Select(filter => filter.Column).Concat(requestedSorts.Select(sort => sort.Column)).Distinct())
         {
             if (joinedFields.TryGetValue(name, out var joinedField))
             {
@@ -84,7 +110,7 @@ internal sealed class ViewQuery
         }
         ExtendedColumns = extended.AsReadOnly();
 
-        foreach (var filter in filters)
+        foreach (var filter in allFilters)
         {
             foreach (var condition in filter.AnyOf)
             {
@@ -104,6 +130,24 @@ internal sealed class ViewQuery
         }
         sorts = sortList.ToArray();
     }
+
+    private static PleasanterFilterGroup Snapshot(PleasanterFilterGroup group, int depth)
+    {
+        if (depth > 32 || group.Filters.Count == 0 && group.Groups.Count == 0)
+        {
+            throw new ArgumentException("空の条件グループまたは深すぎる条件は指定できません。", "view");
+        }
+        return group with
+        {
+            Filters = group.Filters.Select(filter => filter with { AnyOf = filter.AnyOf.ToArray() }).ToArray(),
+            Groups = group.Groups.Select(child => Snapshot(child, depth + 1)).ToArray()
+        };
+    }
+
+    private static IEnumerable<PleasanterColumnFilter> Leaves(PleasanterFilterGroup group) =>
+        group.Filters.Concat(group.Groups.SelectMany(Leaves));
+
+    internal static string EncodeSelection<T>(T value) => JsonSerializer.Serialize(value, SelectionJson);
 
     internal static string? StandardKind(PleasanterTable table, string name) => name switch
     {
@@ -176,15 +220,35 @@ internal sealed class ViewQuery
                 {
                     continue;
                 }
-                if (linkColumns?.ContainsKey(name.GetString()!) != true
-                    && (links || ReadProperty(definition, "MultipleSelections").ValueKind == JsonValueKind.True))
+                var columnName = name.GetString()!;
+                if (links && linkColumns?.ContainsKey(columnName) != true)
                 {
-                    throw new ArgumentException("リンク項目と複数選択項目は、この一覧条件に指定できません。", "view");
+                    throw new ArgumentException("リンク項目は、この一覧条件に指定できません。", "view");
+                }
+                if (!links && ReadProperty(definition, "MultipleSelections").ValueKind == JsonValueKind.True)
+                {
+                    multipleChoices.Add(columnName);
+                    if (linkColumns?.ContainsKey(columnName) != true && sorts.Any(sort => sort.Column == columnName))
+                    {
+                        throw new ArgumentException("複数選択項目は、この並び順に指定できません。", "view");
+                    }
                 }
                 if (kind == "Num" && ReadProperty(definition, "Nullable").ValueKind == JsonValueKind.True)
                 {
                     nullableNumbers.Add(name.GetString()!);
                 }
+            }
+        }
+        foreach (var filter in filters.Concat(filterGroups.SelectMany(Leaves)))
+        {
+            var multi = multipleChoices.Contains(filter.Column) || linkColumns?.GetValueOrDefault(filter.Column)?.Multiple == true;
+            if (filter.AnyOf.Any(condition =>
+                (condition.Operator == PleasanterFilterOperator.ContainsSelection || condition.SelectionArray)
+                    && !multi && !joinedFields.ContainsKey(filter.Column)
+                || multi && linkColumns?.ContainsKey(filter.Column) != true && !condition.SelectionArray
+                    && condition.Operator is not (PleasanterFilterOperator.ContainsSelection or PleasanterFilterOperator.IsBlank)))
+            {
+                throw new ArgumentException("項目の複数選択設定に対応しないフィルタです。", "view");
             }
         }
     }
@@ -194,9 +258,28 @@ internal sealed class ViewQuery
         get
         {
             var index = 0;
-            return string.Concat(filters.Select(filter => " AND (" + string.Join(" OR ",
-                filter.AnyOf.Select(condition => FilterExpression(filter.Column, condition, index++))) + ")"))
-                + searchPlan?.Predicate;
+            return string.Concat(filters.Select(filter => " AND " + ColumnSql(filter))
+                .Concat(filterGroups.Select(group => " AND " + GroupSql(group)))) + searchPlan?.Predicate;
+
+            string GroupSql(PleasanterFilterGroup group) => "(" + string.Join(group.MatchAny ? " OR " : " AND ",
+                group.Filters.Select(ColumnSql).Concat(group.Groups.Select(GroupSql))) + ")";
+
+            string ColumnSql(PleasanterColumnFilter filter)
+            {
+                var expression = "(" + string.Join(" OR ", filter.AnyOf.Select(condition => FilterExpression(filter.Column, condition, index++))) + ")";
+                if (!filter.Negated)
+                {
+                    return expression;
+                }
+                var joined = joinedFields.ContainsKey(filter.Column);
+                var scope = joined ? LinkTitles!.FilterJoined(filter.Column, "1 = 1") + " AND " : "";
+                if (kinds[filter.Column] == "Date" && !filter.AnyOf.Any(value => value.Operator == PleasanterFilterOperator.IsBlank))
+                {
+                    scope += joined ? LinkTitles!.FilterJoined(filter.Column, $"{LinkTitles.FieldValue(filter.Column)} IS NOT NULL") + " AND "
+                        : $"r.\"{filter.Column}\" IS NOT NULL AND ";
+                }
+                return $"({scope}CASE WHEN {expression} THEN 0 ELSE 1 END = 1)";
+            }
         }
     }
 
@@ -224,16 +307,17 @@ internal sealed class ViewQuery
         for (var index = 0; index < conditions.Count; index++)
         {
             var (kind, condition) = conditions[index];
-            if (condition.LinkBlank != LinkBlankMatch.None)
+            if (condition.LinkBlank != LinkBlankMatch.None || condition.Operator == PleasanterFilterOperator.IsBlank)
             {
                 continue;
             }
             var (name, type, value) = Parameter($"@viewFilter{index}", kind, condition.Value, storedZone);
-            if (condition.Operator is PleasanterFilterOperator.StartsWith or PleasanterFilterOperator.Contains)
+            if (condition.Operator is PleasanterFilterOperator.StartsWith or PleasanterFilterOperator.Contains or PleasanterFilterOperator.ContainsSelection)
             {
-                var escaped = ((string)value).Replace("!", "!!").Replace("%", "!%").Replace("_", "!_")
+                var text = condition.Operator == PleasanterFilterOperator.ContainsSelection ? EncodeSelection((string)value) : (string)value;
+                var escaped = text.Replace("!", "!!").Replace("%", "!%").Replace("_", "!_")
                     .Replace("[", dbms == PleasanterDbms.SqlServer ? "![" : "[", StringComparison.Ordinal);
-                value = (condition.Operator == PleasanterFilterOperator.Contains ? "%" : "") + escaped + "%";
+                value = (condition.Operator == PleasanterFilterOperator.StartsWith ? "" : "%") + escaped + "%";
             }
             yield return (name, type, value);
             if (condition.Operator == PleasanterFilterOperator.Between)
@@ -260,9 +344,22 @@ internal sealed class ViewQuery
         var field = joined ? LinkTitles!.FieldValue(column) : $"r.\"{column}\"";
         if (condition.LinkBlank != LinkBlankMatch.None)
         {
-            return condition.LinkBlank == LinkBlankMatch.EmptySelection
+            var blank = condition.LinkBlank == LinkBlankMatch.EmptySelection
                 ? $"(COALESCE({field}, '') IN ('', '[]'))"
                 : $"(COALESCE({field}, '') = '')";
+            return joined ? LinkTitles!.FilterJoined(column, blank) : blank;
+        }
+        if (condition.Operator == PleasanterFilterOperator.IsBlank)
+        {
+            var blank = kinds[column] switch
+            {
+                "Class" or "Text" or "Description" when multipleChoices.Contains(column) || condition.SelectionArray =>
+                    $"COALESCE({field}, '') IN ('', '[]')",
+                "Class" or "Text" or "Description" => $"COALESCE({field}, '') = ''",
+                "Int" or "Num" when !nullableNumbers.Contains(column) => $"COALESCE({field}, 0) = 0",
+                _ => $"{field} IS NULL"
+            };
+            return joined ? LinkTitles!.FilterJoined(column, blank) : $"({blank})";
         }
         var parameter = $"@viewFilter{index}";
         var expression = condition.Operator switch
@@ -323,8 +420,8 @@ internal sealed class ViewQuery
         var text = kind is "Text" or "Class" or "Description";
         var allowed = condition.Operator switch
         {
-            PleasanterFilterOperator.Equal => true,
-            PleasanterFilterOperator.StartsWith or PleasanterFilterOperator.Contains => text,
+            PleasanterFilterOperator.Equal or PleasanterFilterOperator.IsBlank => true,
+            PleasanterFilterOperator.StartsWith or PleasanterFilterOperator.Contains or PleasanterFilterOperator.ContainsSelection => text,
             PleasanterFilterOperator.AtLeast or PleasanterFilterOperator.AtMost or PleasanterFilterOperator.Between
                 => !text && kind != "Check",
             _ => false
@@ -333,7 +430,10 @@ internal sealed class ViewQuery
         {
             throw new ArgumentException("項目の種類に対応しないフィルタです。", "view");
         }
-        _ = Parameter("", kind, condition.Value, TimeZoneInfo.Utc);
+        if (condition.Operator != PleasanterFilterOperator.IsBlank)
+        {
+            _ = Parameter("", kind, condition.Value, TimeZoneInfo.Utc);
+        }
         if (condition.UpperValue is not null)
         {
             _ = Parameter("", kind, condition.UpperValue, TimeZoneInfo.Utc);
