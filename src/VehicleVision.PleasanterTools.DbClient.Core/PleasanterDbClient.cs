@@ -251,9 +251,13 @@ public sealed class PleasanterDbClient(
                 {
                     AddParameter(command, parameter.Name, parameter.Type, parameter.Value);
                 }
-                if (savedView?.LinkedFilters is { } linkedFilters)
+                if (savedView is not null && (savedView.LinkedFilters is not null || savedView.LinkedGroups is not null))
                 {
-                    var complete = savedView.Query with { Filters = savedView.Query.Filters.Concat(linkedFilters(titles)).ToArray() };
+                    var complete = savedView.Query with
+                    {
+                        Filters = savedView.Query.Filters.Concat(savedView.LinkedFilters?.Invoke(titles) ?? []).ToArray(),
+                        FilterGroups = savedView.LinkedGroups?.Invoke(titles) ?? savedView.Query.FilterGroups
+                    };
                     viewQuery = new(dbms, table, complete, titles);
                 }
             }

@@ -91,9 +91,11 @@ var page = await client.ReadViewAsync(
 
 `Filters` の各条件は AND、同じ列の `AnyOf` は OR で適用します。範囲の境界は両端を含みます。文字列は完全一致・前方一致・部分一致、数値と日時は一致・上下限・範囲、チェック項目は真偽値で指定できます。日時条件にはオフセット付きの `DateTimeOffset` を渡します。対象は ID、タイトル、本文、状態、管理者、担当者、作成者、更新者、作成・更新日時、`Issues` の開始・完了日時、および有効な追加項目です。
 
+`FilterGroups` で列間の AND・OR を組み合わせられます。グループ内の条件を OR にするには `MatchAny = true` を指定し、下位グループは `Groups` に入れます。各グループは既存の `Filters` と AND で結合します。列条件の `Negated = true` はその列の条件全体を否定します。空欄には `PleasanterFilterValue.Blank` を使います。複数選択の分類項目では `ContainsSelection` で選択肢単位の一致、`ExactSelections(...)` で選択順も含む完全一致を指定できます。
+
 並び順は `Sorts` の指定順です。標準 API と同様に、未指定の更新日時とレコード ID を降順で補います。続きは同じ条件で `NextOffset` を渡してください。ケース比較や文字列順の結果は接続先 DB の照合順序に従います。タイトルの並び替えには `Items.ReferenceId` と `Items.Title` の SELECT 権限が必要です。
 
-条件列は利用者が全レコードで読める項目に限ります。リンク先の項目、複数選択項目、全文検索、列をまたぐ OR、否定や任意の API `View` JSON が必要な場合は標準 API を使ってください。 [Pleasanter の列フィルタとソート](https://pleasanter.org/ja/manual/developers-guide/json-data-layout/api-view/api-view-columnfilter/)
+条件列は利用者が全レコードで読める項目に限ります。OR や否定を含む条件に閲覧できない列がある場合は一覧取得を拒否します。リンク先の項目や全文検索は保存済みビューから指定できます。任意の API `View` JSON を送る場合は標準 API を使ってください。 [Pleasanter の列フィルタとソート](https://www.pleasanter.org/ja/manual/developers-guide/json-data-layout/api-view/)
 
 ### 保存済みビュー
 
@@ -113,7 +115,7 @@ var page = await client.ReadSavedViewAsync(
 
 期間末は標準 API と同じように `Rds.MinimumTime` を差し引き、比較境界を秒単位に切り捨てます。Pleasanter 側の既定値 3 ミリ秒を変更している場合は、クライアント作成時に `RelativeDateMinimumTimeMilliseconds` に同じ値を設定してください。日付だけを入力する完了日時列では、標準 API と同じ翌日基準で保存時刻を照合します。
 
-自分・未完了などの簡易フィルタ、履歴、リンク以外の複数選択やセッションのフィルタを引き継ぐビューは標準 API を利用してください。 [Pleasanter の日付フィルタ](https://pleasanter.org/ja/manual/server-script-view-filters)
+保存済みビューでは `or_`・`and_` のグループ、サイト設定で有効な `ColumnFilterNegatives`、空欄、複数選択の条件を読み取ります。空欄には文字列の NULL と空文字、複数選択の空配列も含めます。数値の空欄は NULL と、列が NULL 許容でない場合の 0 を含みます。自分・未完了などの簡易フィルタ、履歴、セッションのフィルタを引き継ぐビューは標準 API を利用してください。 [Pleasanter の日付フィルタ](https://pleasanter.org/ja/manual/server-script-view-filters)
 
 #### リンク項目
 

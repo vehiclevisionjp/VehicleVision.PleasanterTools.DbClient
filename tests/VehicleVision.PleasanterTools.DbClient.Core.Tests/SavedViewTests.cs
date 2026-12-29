@@ -3,6 +3,44 @@ namespace VehicleVision.PleasanterTools.DbClient.Core.Tests;
 public sealed class SavedViewTests
 {
     [Theory]
+    [InlineData(PleasanterDbms.PostgreSql, "ILIKE")]
+    [InlineData(PleasanterDbms.SqlServer, "LIKE")]
+    [InlineData(PleasanterDbms.MySql, "LIKE")]
+    public void 保存済みの列間条件に否定と空欄と複数選択を組み合わせる(PleasanterDbms dbms, string op)
+    {
+        const string settings = """
+            {"GridColumns":["ResultId","ClassA","ClassB"],"UseNegativeFilters":true,
+             "Columns":[{"ColumnName":"ClassB","MultipleSelections":true,"ChoicesText":"a\nb"}],
+             "Views":[{"Id":1,"ColumnFilterHash":{"or_1":{"ClassA":" ","ClassB":["a","\t"]}},
+                       "ColumnFilterNegatives":["or_1\\ClassB"]}]}
+            """;
+        var saved = Assert.IsType<SavedView>(SavedView.Load(settings, PleasanterTable.Results, 1, 202, 0, "[]", "UTC"));
+        var view = new ViewQuery(dbms, PleasanterTable.Results, saved.Query);
+        view.Authorize(settings, new(settings, 202, 0, "[]", 1), saved.Grid);
+
+        Assert.Contains("""COALESCE(r."ClassA", '') = ''""", view.FilterSql);
+        Assert.Contains("""OR (CASE WHEN""", view.FilterSql);
+        Assert.Contains($"""r."ClassB" {op} @viewFilter1""", view.FilterSql);
+        Assert.Contains("""COALESCE(r."ClassB", '') IN ('', '[]')""", view.FilterSql);
+        Assert.Equal("%\"a\"%", Assert.Single(view.Parameters(TimeZoneInfo.Utc)).Value);
+    }
+
+    [Fact]
+    public void 列間条件でも読取り権限がない項目の否定と空欄を拒否する()
+    {
+        const string settings = """
+            {"EditorColumns":["ClassA","ClassB"],"ReadColumnAccessControls":[{"ColumnName":"ClassB","Users":[201]}]}
+            """;
+        var view = new ViewQuery(PleasanterDbms.PostgreSql, PleasanterTable.Results, new()
+        {
+            FilterGroups = [new(true, [new("ClassA", [new(PleasanterFilterOperator.Equal,"red")]),
+                new("ClassB", [PleasanterFilterValue.Blank]) { Negated = true }])]
+        });
+
+        Assert.Throws<ArgumentException>(() => view.Authorize(settings, new(settings, 202, 0, "[]", 1)));
+    }
+
+    [Theory]
     [InlineData(PleasanterDbms.PostgreSql, "json_array_elements_text", "json_agg", "LIMIT 1")]
     [InlineData(PleasanterDbms.SqlServer, "OPENJSON", "FOR JSON PATH", "TOP (1)")]
     [InlineData(PleasanterDbms.MySql, "JSON_TABLE", "JSON_ARRAYAGG", "LIMIT 1")]
