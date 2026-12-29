@@ -115,7 +115,13 @@ var page = await client.ReadSavedViewAsync(
 
 期間末は標準 API と同じように `Rds.MinimumTime` を差し引き、比較境界を秒単位に切り捨てます。Pleasanter 側の既定値 3 ミリ秒を変更している場合は、クライアント作成時に `RelativeDateMinimumTimeMilliseconds` に同じ値を設定してください。日付だけを入力する完了日時列では、標準 API と同じ翌日基準で保存時刻を照合します。
 
-保存済みビューでは `or_`・`and_` のグループ、サイト設定で有効な `ColumnFilterNegatives`、空欄、複数選択の条件を読み取ります。空欄には文字列の NULL と空文字、複数選択の空配列も含めます。数値の空欄は NULL と、列が NULL 許容でない場合の 0 を含みます。自分・未完了などの簡易フィルタ、履歴、セッションのフィルタを引き継ぐビューは標準 API を利用してください。 [Pleasanter の日付フィルタ](https://pleasanter.org/ja/manual/server-script-view-filters)
+保存済みビューでは `or_`・`and_` のグループ、サイト設定で有効な `ColumnFilterNegatives`、空欄、複数選択の条件を読み取ります。空欄には文字列の NULL と空文字、複数選択の空配列も含めます。数値の空欄は NULL と、列が NULL 許容でない場合の 0 を含みます。履歴とセッションのフィルタを引き継ぐビューは標準 API を利用してください。 [Pleasanter の日付フィルタ](https://pleasanter.org/ja/manual/server-script-view-filters)
+
+保存済みビューでは「未完了」と「自分」の簡易フィルタも使えます。期限付きテーブルでは「期限が近い」「遅延」「期限超過」にも対応します。「期限が近い」の基準日は利用者のタイムゾーンで求めます。「遅延」では予定の経過に対する進捗率を、「期限超過」では完了日時を、接続先 DB の現在時刻で評価します。簡易フィルタが使う列の読取り権限も必要です。
+
+Pleasanter の `General.json` で `CompletionCode`（既定 900）、`NearCompletionTimeBeforeDays` または `NearCompletionTimeAfterDays`（既定は各 7 日）を変更した場合は、クライアントの `QuickFilterOptions` に同じ値を設定します。期限日数のサイト設定があればそちらを優先します。 [Pleasanter のレコードの検索](https://www.pleasanter.org/ja/manual/users-guide/table/record-authoring/data-analysis/table-record-search/) · [期限日数の設定](https://pleasanter.org/ja/manual/table-management-filter-near-completion-time)
+
+MySQL で Pleasanter 1.5.10.0 が「期限が近い」の下限を月・日・年の順で SQL に渡す環境では、標準 API が設定範囲より古いレコードを含める場合があります。DbClient は日付型のパラメーターで範囲の両端を適用します。 [Pleasanter の期限フィルタ処理](https://github.com/Implem/Implem.Pleasanter/blob/c6d8974df84ab5ba6029aaf394f9613b3a4211cb/Implem.Pleasanter/Libraries/Settings/View.cs#L2043)
 
 #### リンク項目
 
