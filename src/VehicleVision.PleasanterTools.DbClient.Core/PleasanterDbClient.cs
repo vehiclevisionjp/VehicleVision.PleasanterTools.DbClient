@@ -37,6 +37,14 @@ public sealed record PleasanterPage(IReadOnlyList<PleasanterRecord> Records, lon
     public PleasanterPageStatus Status { get; init; } = PleasanterPageStatus.Ok;
 }
 
+/// <summary>保存済みビューの簡易フィルタに使う Pleasanter General.json の値。</summary>
+public sealed record PleasanterQuickFilterOptions
+{
+    public int CompletionCode { get; init; } = 900;
+    public int NearCompletionTimeBeforeDays { get; init; } = 7;
+    public int NearCompletionTimeAfterDays { get; init; } = 7;
+}
+
 /// <summary>Pleasanter の通常テーブルを読み取り専用で参照する。</summary>
 /// <param name="dbms">接続先の種類。</param>
 /// <param name="createConnection">開いていない読み取り専用接続を毎回生成する関数。</param>
@@ -69,6 +77,9 @@ public sealed class PleasanterDbClient(
 
     /// <summary>保存済みビューのリンク項目に、閲覧可能なリンク先の表示名を使う。</summary>
     public bool DisplayLinkTitles { get; init; }
+
+    /// <summary>Pleasanter の完了コードと「期限が近い」の既定日数を変更した環境で指定する。</summary>
+    public PleasanterQuickFilterOptions QuickFilterOptions { get; init; } = new();
 
     /// <summary>保存済みビューの相対日付に適用する Pleasanter の Rds.MinimumTime。既定値は 3 ミリ秒。</summary>
     public int RelativeDateMinimumTimeMilliseconds
@@ -223,7 +234,7 @@ public sealed class PleasanterDbClient(
             if (savedViewId is int viewId)
             {
                 savedView = SavedView.Load(settings, table, viewId, user.UserId, department, groups, userZone,
-                    DateTimeOffset.UtcNow, RelativeDateMinimumTimeMilliseconds);
+                    DateTimeOffset.UtcNow, RelativeDateMinimumTimeMilliseconds, QuickFilterOptions);
                 if (savedView is null)
                 {
                     return NotFound;

@@ -12,14 +12,14 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
 
     private static readonly string[] UnsupportedOptions =
     [
-        "Incomplete", "Own", "NearCompletionTime", "Delay", "Overdue", "KeepFilterState",
+        "KeepFilterState",
         "KeepSorterState", "ColumnFilterExpressions", "ViewExtensionsHash", "ShowHistory",
         "MergeSessionViewFilters", "MergeSessionViewSorters", "OnSelectingWhere", "OnSelectingOrderBy", "ColumnPlaceholders"
     ];
 
     public static SavedView? Load(
         string settings, PleasanterTable table, int viewId, int userId, int deptId, string groupsJson, string userZone,
-        DateTimeOffset? now = null, int minimumTimeMilliseconds = 3)
+        DateTimeOffset? now = null, int minimumTimeMilliseconds = 3, PleasanterQuickFilterOptions? quickFilterOptions = null)
     {
         using var json = JsonDocument.Parse(settings);
         var root = json.RootElement;
@@ -70,7 +70,9 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
         return new(new()
         {
             Filters = top.Select(filter => ReadLeaf(filter, null)).OfType<PleasanterColumnFilter>().ToArray(),
-            FilterGroups = ReadGroups(groups, null), Sorts = sorts, Search = ReadSearch(root, view), LinkColumns = links, JoinedFields = joined
+            FilterGroups = ReadGroups(groups, null), Sorts = sorts, Search = ReadSearch(root, view),
+            QuickFilters = ReadQuickFilters(root, view, table, userId, negatives, relativeDates, quickFilterOptions),
+            LinkColumns = links, JoinedFields = joined
         }, projected, fields)
         {
             LinkedFilters = !top.Any(filter => joined.ContainsKey(filter.Name)) ? null
@@ -110,6 +112,54 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
     }
 
     private sealed record FilterEntry(string Name, JsonElement Value, bool Negated, FilterEntry[]? Children);
+
+    private static SavedQuickFilters? ReadQuickFilters(
+        JsonElement site, JsonElement view, PleasanterTable table, int userId, IReadOnlySet<string?> negatives,
+        RelativeDates dates, PleasanterQuickFilterOptions? options)
+    {
+        var incomplete = Negation("Incomplete");
+        var own = Negation("Own");
+        var near = Negation("NearCompletionTime");
+        var delay = Negation("Delay");
+        var overdue = Negation("Overdue");
+        if (table != PleasanterTable.Issues)
+        {
+            near = delay = overdue = null;
+        }
+        if (incomplete is null && own is null && near is null && delay is null && overdue is null)
+        {
+            return null;
+        }
+
+        options ??= new();
+        (DateTime Start, DateTime End, bool Negated)? range = null;
+        if (near is bool notNear)
+        {
+            var before = Days("NearCompletionTimeBeforeDays", options.NearCompletionTimeBeforeDays);
+            var after = Days("NearCompletionTimeAfterDays", options.NearCompletionTimeAfterDays);
+            var (today, _) = dates.LocalDay();
+            // 標準 API の簡易フィルタは利用者の暦日を保存列と直接比較する。
+            range = (today.AddDays(-before), today.AddDays(after + 1d).AddMilliseconds(-dates.MinimumTimeMilliseconds), notNear);
+        }
+        return new(userId, options.CompletionCode, incomplete, own, delay, overdue, range);
+
+        bool? Negation(string name) => Property(view, name).ValueKind switch
+        {
+            JsonValueKind.Undefined or JsonValueKind.Null or JsonValueKind.False => null,
+            JsonValueKind.True => negatives.Contains("ViewFilters_" + name),
+            _ => throw new JsonException("保存済みビューの簡易フィルタには真偽値を指定してください。")
+        };
+
+        int Days(string name, int fallback)
+        {
+            var setting = Property(site, name);
+            if (setting.ValueKind != JsonValueKind.Number || !setting.TryGetDecimal(out var value))
+            {
+                return fallback;
+            }
+            return value is >= int.MinValue and <= int.MaxValue ? Convert.ToInt32(value) : 0;
+        }
+    }
 
     private static JsonElement CloneElement(JsonElement value) => value.ValueKind == JsonValueKind.Undefined ? default : value.Clone();
 
@@ -362,33 +412,32 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
         {
             return relative;
         }
-        var userZone = relativeDates.ZoneId;
         if (bounds.Length == 1)
         {
             return new(kind == "Date" ? PleasanterFilterOperator.AtLeast : PleasanterFilterOperator.Equal,
-                FilterValue(kind, bounds[0], userZone));
+                FilterValue(kind, bounds[0], relativeDates.ZoneId, shiftCompletionDate));
         }
         if (bounds[0].Length == 0)
         {
-            return new(PleasanterFilterOperator.AtMost, FilterValue(kind, bounds[1], userZone));
+            return new(PleasanterFilterOperator.AtMost, FilterValue(kind, bounds[1], relativeDates.ZoneId, shiftCompletionDate));
         }
-        var lower = FilterValue(kind, bounds[0], userZone);
+        var lower = FilterValue(kind, bounds[0], relativeDates.ZoneId, shiftCompletionDate);
         return bounds[1].Length == 0
             ? new(PleasanterFilterOperator.AtLeast, lower)
-            : new(PleasanterFilterOperator.Between, lower, FilterValue(kind, bounds[1], userZone));
+            : new(PleasanterFilterOperator.Between, lower, FilterValue(kind, bounds[1], relativeDates.ZoneId, shiftCompletionDate));
     }
 
-    private static object FilterValue(string kind, string value, string userZone) => kind switch
+    private static object FilterValue(string kind, string value, string userZone, bool shiftCompletionDate) => kind switch
     {
         "Id" when long.TryParse(value, CultureInfo.InvariantCulture, out var id) => id,
         "Int" when int.TryParse(value, CultureInfo.InvariantCulture, out var number) => number,
         "Num" when decimal.TryParse(value, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
             CultureInfo.InvariantCulture, out var number) => number,
-        "Date" => LocalDate(value, userZone),
+        "Date" => LocalDate(value, userZone, shiftCompletionDate),
         _ => throw new NotSupportedException("保存済みビューの日付または数値の条件を解釈できません。")
     };
 
-    private static DateTimeOffset LocalDate(string value, string userZone)
+    private static DateTimeOffset LocalDate(string value, string userZone, bool shiftCompletionDate)
     {
         string[] formats = ["yyyy/M/d", "yyyy/M/d H:m", "yyyy/M/d H:m:s.FFFFFFF", "yyyy-M-d", "yyyy-M-d H:m",
             "yyyy-M-d H:m:s.FFFFFFF", "yyyy-M-d'T'H:m:s.FFFFFFF"];
@@ -396,6 +445,10 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
             || !DateTime.TryParseExact(value, formats, CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
         {
             throw new NotSupportedException("保存済みビューの日付条件には固定日時と利用者のタイムゾーンが必要です。");
+        }
+        if (shiftCompletionDate)
+        {
+            date = date.AddDays(1);
         }
         var zone = TimeZoneInfo.FindSystemTimeZoneById(userZone.Trim());
         if (zone.IsInvalidTime(date) || zone.IsAmbiguousTime(date))
@@ -444,13 +497,7 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
             {
                 return null;
             }
-            if (string.IsNullOrWhiteSpace(ZoneId))
-            {
-                throw new NotSupportedException("相対日付のフィルタには利用者のタイムゾーンが必要です。");
-            }
-
-            var zone = TimeZoneInfo.FindSystemTimeZoneById(ZoneId.Trim());
-            var day = TimeZoneInfo.ConvertTime(Now, zone).Date;
+            var (day, zone) = LocalDay();
             var (first, next) = value switch
             {
                 "Today" => (day, day.AddDays(1)),
@@ -467,6 +514,16 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
             // 標準 API は期間末の補正後に、比較条件を秒単位の日時に変換する。
             last = last.AddTicks(-(last.Ticks % TimeSpan.TicksPerSecond));
             return new(PleasanterFilterOperator.Between, ToInstant(first, zone), ToInstant(last, zone));
+        }
+
+        public (DateTime Day, TimeZoneInfo Zone) LocalDay()
+        {
+            if (string.IsNullOrWhiteSpace(ZoneId))
+            {
+                throw new NotSupportedException("相対日付のフィルタには利用者のタイムゾーンが必要です。");
+            }
+            var zone = TimeZoneInfo.FindSystemTimeZoneById(ZoneId.Trim());
+            return (TimeZoneInfo.ConvertTime(Now, zone).Date, zone);
         }
 
         private static (DateTime First, DateTime Next) Month(DateTime day)
