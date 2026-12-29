@@ -83,11 +83,44 @@ public sealed class SavedViewTests
             .ForView(PleasanterTable.Results, saved.Fields, view);
         sql = sql.Replace('`', '"');
         Assert.Contains("""(ls."SiteId" = @linkSite1 AND ls."ReferenceType" = 'Issues'""", sql);
-        Assert.DoesNotContain("""(ls."SiteId" = @linkSite0 AND ls."ReferenceType" = 'Results'""", sql);
+        Assert.DoesNotContain("""li."SiteId" = @linkSite0""", sql);
         Assert.Contains("""lr."Manager" = @user""", sql);
         Assert.Contains("""a."ReferenceId" = li."ReferenceId" AND (a."PermissionType" & 1) = 1""", sql);
         Assert.Contains("""lt."Title" FROM link_items lt""", sql);
-        Assert.Contains("""ls."PermissionMask" = @linkMask0""", sql);
+        Assert.Contains("""ls."PermissionMask" = @linkMask1""", sql);
+    }
+
+    [Theory]
+    [InlineData(PleasanterDbms.PostgreSql)]
+    [InlineData(PleasanterDbms.SqlServer)]
+    [InlineData(PleasanterDbms.MySql)]
+    public void リンク先の列権限を表示とフィルタとソートに適用する(PleasanterDbms dbms)
+    {
+        const string settings = """
+            {"GridColumns":["ResultId","ClassA~9003,NumA","ClassA~9003,DescriptionA"],"EditorColumns":["ClassA"],
+             "Links":[{"ColumnName":"ClassA","SiteId":9003}],
+             "Views":[{"Id":1,"ColumnFilterHash":{"ClassA~9003,DescriptionA":"word","ClassA~9003,NumA":"[\"5,10\"]"},
+                       "ColumnSorterHash":{"ClassA~9003,DescriptionA":"asc","ClassA~9003,NumA":"desc"}}]}
+            """;
+        var saved = Assert.IsType<SavedView>(SavedView.Load(settings, PleasanterTable.Results, 1, 202, 0, "[]", "UTC"));
+        var initial = new ViewQuery(dbms, PleasanterTable.Results, saved.Query);
+        initial.ConfigureLinkTitles(saved.Grid, display: false);
+        var titles = Assert.IsType<LinkTitles>(initial.LinkTitles);
+        titles.AddSite(9003, "Results",
+            """{"ReadColumnAccessControls":[{"ColumnName":"DescriptionA","Users":[201]},{"ColumnName":"NumA","RecordUsers":["Owner"]}]}""",
+            0, 202, 0, "[]");
+        var complete = saved.Query with { Filters = saved.LinkedFilters!(titles).ToArray() };
+        var view = new ViewQuery(dbms, PleasanterTable.Results, complete, titles);
+        view.Authorize(settings, new(settings, 202, 0, "[]", 1), saved.Grid);
+        var sql = new ReadQuery(dbms, "Custom.Schema", true).ForView(PleasanterTable.Results, saved.Fields, view).Replace('`', '"');
+
+        Assert.Contains("""LEFT JOIN "Custom.Schema"."Results" linked0""", sql);
+        Assert.Contains("""linked0."Owner" = @user""", sql);
+        Assert.Contains("""NULL AS "ClassA~9003,DescriptionA" """.TrimEnd(), sql);
+        Assert.DoesNotContain("""linked0."DescriptionA" """.TrimEnd(), sql);
+        Assert.Contains("AND (1 = 0)", sql);
+        Assert.Contains("""linked0."NumA" BETWEEN @viewFilter1 AND @viewUpper1""", sql);
+        Assert.Contains("""COALESCE(NULL, '') AS "ViewSort0" """.TrimEnd(), sql);
     }
 
     [Theory]

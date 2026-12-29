@@ -7,6 +7,8 @@ internal sealed record SavedLink(bool Multiple, IReadOnlyList<long> SiteIds);
 
 internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, ExtendedColumn[] Fields)
 {
+    public Func<LinkTitles, IEnumerable<PleasanterColumnFilter>>? LinkedFilters { get; init; }
+
     private static readonly string[] UnsupportedOptions =
     [
         "Incomplete", "Own", "NearCompletionTime", "Delay", "Overdue", "KeepFilterState",
@@ -45,23 +47,39 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
         var id = table == PleasanterTable.Issues ? "IssueId" : "ResultId";
         var projected = grid.ToHashSet(StringComparer.Ordinal);
         var links = ReadLinks(root);
+        var savedFilters = Object(Property(view, "ColumnFilterHash")).Where(filter => HasValue(filter.Value)).ToArray();
+        var sorts = Object(Property(view, "ColumnSorterHash")).Select(ReadSort).OfType<PleasanterSort>().ToArray();
+        var joined = grid.Concat(savedFilters.Select(filter => filter.Name)).Concat(sorts.Select(sort => sort.Column))
+            .Where(name => name.Contains(',')).Distinct(StringComparer.Ordinal)
+            .ToDictionary(name => name, name => LinkedField.Parse(name, links), StringComparer.Ordinal);
         var fields = grid.Distinct(StringComparer.Ordinal)
             .Where(name => name != id && name is not ("Title" or "CreatedTime" or "UpdatedTime"))
-            .Select(name => ExtendedColumn.ParseGridColumn(table, name, links.ContainsKey(name))).ToArray();
+            .Select(name => joined.TryGetValue(name, out var target) ? ExtendedColumn.FromJoined(target)
+                : ExtendedColumn.ParseGridColumn(table, name, links.ContainsKey(name))).ToArray();
         ValidateGrid(root, projected, links);
 
         var searchTypes = Property(view, "ColumnFilterSearchTypes");
         var relativeDates = new RelativeDates(userZone, now ?? DateTimeOffset.UtcNow, minimumTimeMilliseconds);
-        var filters = Object(Property(view, "ColumnFilterHash"))
-            .Where(filter => HasValue(filter.Value))
+        var filters = savedFilters
+            .Where(filter => !joined.ContainsKey(filter.Name))
             .Select(filter => ReadFilter(root, table, filter, searchTypes, relativeDates, links))
             .OfType<PleasanterColumnFilter>()
             .ToArray();
-        var sorts = Object(Property(view, "ColumnSorterHash"))
-            .Select(sort => ReadSort(sort))
-            .OfType<PleasanterSort>()
-            .ToArray();
-        return new(new() { Filters = filters, Sorts = sorts, Search = ReadSearch(root, view), LinkColumns = links }, projected, fields);
+        var pending = savedFilters.Where(filter => joined.ContainsKey(filter.Name)).Select(filter =>
+            (Field: joined[filter.Name], Value: filter.Value.Clone(),
+                SearchType: Property(searchTypes, filter.Name) is { ValueKind: not JsonValueKind.Undefined } mode ? mode.Clone() : default)).ToArray();
+        return new(new()
+        {
+            Filters = filters, Sorts = sorts, Search = ReadSearch(root, view), LinkColumns = links, JoinedFields = joined
+        }, projected, fields)
+        {
+            LinkedFilters = pending.Length == 0 ? null : titles => pending.Select(filter =>
+            {
+                using var target = JsonDocument.Parse(titles.Settings(filter.Field.SiteId));
+                return ReadFilter(target.RootElement, table, filter.Field.Name, filter.Value, filter.SearchType,
+                    relativeDates, link: null, filter.Field.Storage.Name, filter.Field.Storage.Kind);
+            }).OfType<PleasanterColumnFilter>().ToArray()
+        };
     }
 
     private static SavedSearch? ReadSearch(JsonElement site, JsonElement view)
@@ -191,22 +209,26 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
     private static PleasanterColumnFilter? ReadFilter(
         JsonElement settings, PleasanterTable table, JsonProperty filter, JsonElement searchTypes, RelativeDates relativeDates,
         IReadOnlyDictionary<string, SavedLink> links)
+        => ReadFilter(settings, table, filter.Name, filter.Value, Property(searchTypes, filter.Name), relativeDates,
+            links.GetValueOrDefault(filter.Name), filter.Name);
+
+    private static PleasanterColumnFilter? ReadFilter(JsonElement settings, PleasanterTable table, string name, JsonElement storedValue,
+        JsonElement searchType, RelativeDates relativeDates, SavedLink? link, string storageName, string? storageKind = null)
     {
-        var kind = ViewQuery.StandardKind(table, filter.Name) ?? ExtendedColumn.Parse(filter.Name).Kind;
+        var kind = storageKind ?? ViewQuery.StandardKind(table, name) ?? ExtendedColumn.Parse(name).Kind;
         var text = kind is "Text" or "Class" or "Description";
-        var isLink = links.TryGetValue(filter.Name, out var link);
+        var isLink = link is not null;
         var multipleLink = link?.Multiple == true;
         var (textOperator, multiple) = text
-            ? TextMode(settings, searchTypes, filter.Name, isLink, multipleLink)
+            ? TextMode(settings, searchType, storageName, isLink, multipleLink)
             : (PleasanterFilterOperator.Equal, kind != "Check");
-        using var list = multiple && filter.Value.ValueKind == JsonValueKind.String
-            && filter.Value.GetString()!.TrimStart().StartsWith('[')
-            ? JsonDocument.Parse(filter.Value.GetString()!)
+        using var list = multiple && storedValue.ValueKind == JsonValueKind.String && storedValue.GetString()!.TrimStart().StartsWith('[')
+            ? JsonDocument.Parse(storedValue.GetString()!)
             : null;
-        var source = list?.RootElement ?? filter.Value;
+        var source = list?.RootElement ?? storedValue;
         var values = multiple && source.ValueKind == JsonValueKind.Array ? Array(source).Select(ValueText) : [ValueText(source)];
-        var shiftCompletionDate = filter.Name == "CompletionTime"
-            && Property(Column(settings, filter.Name), "EditorFormat").ToString() is not ("Ymdhm" or "Ymdhms");
+        var shiftCompletionDate = storageName == "CompletionTime"
+            && Property(Column(settings, storageName), "EditorFormat").ToString() is not ("Ymdhm" or "Ymdhms");
         var conditions = isLink
             ? ReadLinkConditions(values.ToArray(), textOperator, multipleLink)
             : values.Select(value => ReadCondition(kind, value, textOperator, relativeDates, shiftCompletionDate)).ToArray();
@@ -218,15 +240,15 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
             }
             throw new NotSupportedException("保存済みビューに空の列条件が含まれています。");
         }
-        return new(filter.Name, conditions);
+        return new(name, conditions);
     }
 
     private static (PleasanterFilterOperator Operator, bool Multiple) TextMode(
-        JsonElement settings, JsonElement searchTypes, string name, bool isLink, bool multipleLink)
+        JsonElement settings, JsonElement searchType, string name, bool isLink, bool multipleLink)
     {
         var column = Column(settings, name);
         var hasChoices = isLink || HasValue(Property(column, "ChoicesText"));
-        var mode = Property(searchTypes, name);
+        var mode = searchType;
         if (mode.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
         {
             mode = Property(column, "SearchType");
