@@ -121,6 +121,8 @@ var page = await client.ReadSavedViewAsync(
 
 Pleasanter の `General.json` で `CompletionCode`（既定 900）、`NearCompletionTimeBeforeDays` または `NearCompletionTimeAfterDays`（既定は各 7 日）を変更した場合は、クライアントの `QuickFilterOptions` に同じ値を設定します。期限日数のサイト設定があればそちらを優先します。 [Pleasanter のレコードの検索](https://www.pleasanter.org/ja/manual/users-guide/table/record-authoring/data-analysis/table-record-search/) · [期限日数の設定](https://pleasanter.org/ja/manual/table-management-filter-near-completion-time)
 
+MySQL で Pleasanter 1.5.10.0 が「期限が近い」の下限を月・日・年の順で SQL に渡す環境では、標準 API が設定範囲より古いレコードを含める場合があります。DbClient は日付型のパラメーターで範囲の両端を適用します。 [Pleasanter の期限フィルタ処理](https://github.com/Implem/Implem.Pleasanter/blob/c6d8974df84ab5ba6029aaf394f9613b3a4211cb/Implem.Pleasanter/Libraries/Settings/View.cs#L2043)
+
 #### リンク項目
 
 保存済みビューで他のテーブルを選択肢にした分類項目を表示・絞り込みできます。既定の返却値は、標準 API の `KeyValues` と `ApiColumnValueDisplayType = "Value"` に合わせたリンク先 ID です。単一選択は ID の文字列、複数選択は ID の JSON 配列を格納した文字列を返します。絞り込みはどちらの表示形式でもリンク元に保存した ID に適用します。 [リンクの設定](https://www.pleasanter.org/ja/manual/table-management-choices-text-link)
