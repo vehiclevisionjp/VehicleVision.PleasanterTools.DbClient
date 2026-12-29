@@ -116,11 +116,50 @@ public sealed class SavedViewTests
 
         Assert.Contains("""LEFT JOIN "Custom.Schema"."Results" linked0""", sql);
         Assert.Contains("""linked0."Owner" = @user""", sql);
-        Assert.Contains("""NULL AS "ClassA~9003,DescriptionA" """.TrimEnd(), sql);
+        Assert.Contains("""NULL AS "LinkedField1" """.TrimEnd(), sql);
         Assert.DoesNotContain("""linked0."DescriptionA" """.TrimEnd(), sql);
         Assert.Contains("AND (1 = 0)", sql);
         Assert.Contains("""linked0."NumA" BETWEEN @viewFilter1 AND @viewUpper1""", sql);
         Assert.Contains("""COALESCE(NULL, '') AS "ViewSort0" """.TrimEnd(), sql);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void 多段リンクでは各段の設定とリンク元項目の権限を確認する(bool configured, bool canFollow)
+    {
+        const string settings = """
+            {"GridColumns":["ResultId","ClassA~9003-ClassB~9004,NumA","ClassA~9003-ClassB~9004-ClassC~9005,NumA"],
+             "EditorColumns":["ClassA"],"Links":[{"ColumnName":"ClassA","SiteId":9003}],"Views":[{"Id":1}]}
+            """;
+        var saved = Assert.IsType<SavedView>(SavedView.Load(settings, PleasanterTable.Results, 1, 202, 0, "[]", "UTC"));
+        var view = new ViewQuery(PleasanterDbms.PostgreSql, PleasanterTable.Results, saved.Query);
+        view.ConfigureLinkTitles(saved.Grid, display: false);
+        var titles = Assert.IsType<LinkTitles>(view.LinkTitles);
+        var links = configured ? """[{"ColumnName":"ClassB","SiteId":9004}]""" : "[]";
+        var middle = canFollow
+            ? $$"""{"Links":{{links}},"ReadColumnAccessControls":[{"ColumnName":"ClassB","RecordUsers":["Owner"]}]}"""
+            : $$"""{"Links":{{links}},"ReadColumnAccessControls":[{"ColumnName":"ClassB","Users":[201]}]}""";
+        titles.AddSite(9003, "Issues", middle, 0, 202, 0, "[]");
+        titles.AddSite(9004, "Results", """{"Links":[{"ColumnName":"ClassC","SiteId":9005}]}""", 1, 202, 0, "[]");
+        titles.AddSite(9005, "Issues", "{}", 1, 202, 0, "[]");
+        view.Authorize(settings, new(settings, 202, 0, "[]", 1), saved.Grid);
+        var joins = titles.Joins("");
+
+        if (configured && canFollow)
+        {
+            Assert.Equal(3, joins.Split("LEFT JOIN", StringSplitOptions.None).Length - 1);
+            Assert.Contains("""linked0."Owner" = @user""", joins);
+            Assert.Contains("""le."SourceId" = @linkSite0""", joins);
+            Assert.Contains("""linked1."ClassC" """.TrimEnd(), joins);
+            Assert.Contains(titles.StorageColumns(), field => field.Table == PleasanterTable.Issues && field.Column.Name == "ClassB");
+        }
+        else
+        {
+            Assert.Empty(joins);
+            Assert.All(saved.Fields, field => Assert.Equal("NULL", titles.ProjectedValue(field.Name)));
+        }
     }
 
     [Theory]
