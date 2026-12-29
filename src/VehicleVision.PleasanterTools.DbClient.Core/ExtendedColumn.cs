@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Data.Common;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
@@ -160,7 +161,15 @@ internal sealed partial class ExtendedColumn
                 var ordinal = index + firstOrdinal;
                 if (field.Joined is not null)
                 {
-                    if (linkTitles is not null && Convert.ToInt32(reader.GetValue(reader.GetOrdinal(linkTitles.VisibilityAlias(field.Name)))) != 0)
+                    if (linkTitles?.ProjectsMultiple(field.Name) == true)
+                    {
+                        var items = reader.IsDBNull(ordinal) ? [] : field.ReadJoinedValues(reader.GetString(ordinal), times);
+                        if (items.Length > 0)
+                        {
+                            values.Add(field.Name, Array.AsReadOnly(items));
+                        }
+                    }
+                    else if (linkTitles is not null && Convert.ToInt32(reader.GetValue(reader.GetOrdinal(linkTitles.VisibilityAlias(field.Name)))) != 0)
                     {
                         values.Add(field.Name, field.GetValue(reader, ordinal, times, settings, savedGrid));
                     }
@@ -180,6 +189,29 @@ internal sealed partial class ExtendedColumn
         }
 
         return new ReadOnlyDictionary<string, object?>(values);
+    }
+
+    private object?[] ReadJoinedValues(string json, RecordTimeConverter times)
+    {
+        var items = JsonSerializer.Deserialize<JoinedValue[]>(json) ?? [];
+        return items.OrderBy(item => item.Position, StringComparer.Ordinal).Select<JoinedValue, object?>(item =>
+        {
+            var value = item.Value;
+            if (value.ValueKind == JsonValueKind.Null)
+            {
+                return kind is "Class" or "Description" or "Text" ? "" : null;
+            }
+            return kind switch
+            {
+                "Date" => times.Convert(DateTime.Parse(value.GetString()!, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)),
+                "Num" => value.GetDecimal(),
+                "Check" => value.GetInt32() != 0,
+                "Attachments" => ReadAttachmentMetadata(value.GetString()!),
+                "Int" => value.GetInt32(),
+                "Id" => value.GetInt64(),
+                _ => value.GetString()
+            };
+        }).ToArray();
     }
 
     private object? GetValue(DbDataReader reader, int ordinal, RecordTimeConverter times, SiteColumns settings, bool savedGrid)
@@ -215,4 +247,5 @@ internal sealed partial class ExtendedColumn
     }
 
     private sealed record AttachmentMetadata(string? Guid, string? Name, long? Size, string? HashCode, bool? Deleted);
+    private sealed record JoinedValue(string Position, JsonElement Value);
 }
