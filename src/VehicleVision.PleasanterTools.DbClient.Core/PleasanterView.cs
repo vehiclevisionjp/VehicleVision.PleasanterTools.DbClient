@@ -279,7 +279,7 @@ internal sealed class ViewQuery
         {
             expression = $"({expression} OR {field} IS NULL)";
         }
-        return joined ? $"({LinkTitles!.FieldVisible(column)} AND {expression})" : expression;
+        return joined ? LinkTitles!.FilterJoined(column, expression) : expression;
     }
 
     private string SortExpression(PleasanterSort sort)
@@ -293,7 +293,7 @@ internal sealed class ViewQuery
             return """COALESCE(view_item."Title", '')""";
         }
         var joined = joinedFields.ContainsKey(sort.Column);
-        var field = joined ? LinkTitles!.ProjectedValue(sort.Column) : $"r.\"{sort.Column}\"";
+        var field = joined ? LinkTitles!.SortJoined(sort.Column) : $"r.\"{sort.Column}\"";
         return kinds.GetValueOrDefault(sort.Column) switch
         {
             "Text" or "Class" or "Description" => $"COALESCE({field}, '')",

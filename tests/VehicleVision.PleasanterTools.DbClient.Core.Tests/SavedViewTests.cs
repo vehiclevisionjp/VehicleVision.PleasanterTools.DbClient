@@ -3,6 +3,48 @@ namespace VehicleVision.PleasanterTools.DbClient.Core.Tests;
 public sealed class SavedViewTests
 {
     [Theory]
+    [InlineData(PleasanterDbms.PostgreSql, "json_array_elements_text", "json_agg", "LIMIT 1")]
+    [InlineData(PleasanterDbms.SqlServer, "OPENJSON", "FOR JSON PATH", "TOP (1)")]
+    [InlineData(PleasanterDbms.MySql, "JSON_TABLE", "JSON_ARRAYAGG", "LIMIT 1")]
+    public void 複数選択の各段を展開して閲覧可能な値だけで表示と条件と並び順を計算する(
+        PleasanterDbms dbms, string expansion, string aggregate, string first)
+    {
+        const string name = "ClassA~9003-ClassB~9004,NumA";
+        const string settings = """
+            {"GridColumns":["ResultId","ClassA~9003-ClassB~9004,NumA"],"EditorColumns":["ClassA"],
+             "Links":[{"ColumnName":"ClassA","SiteId":9003}],
+             "Columns":[{"ColumnName":"ClassA","MultipleSelections":true}],
+             "Views":[{"Id":1,"ColumnFilterHash":{"ClassA~9003-ClassB~9004,NumA":"[\"20\"]"},
+                              "ColumnSorterHash":{"ClassA~9003-ClassB~9004,NumA":"desc"}}]}
+            """;
+        var saved = Assert.IsType<SavedView>(SavedView.Load(settings, PleasanterTable.Results, 1, 202, 0, "[]", "UTC"));
+        var initial = new ViewQuery(dbms, PleasanterTable.Results, saved.Query);
+        initial.ConfigureLinkTitles(saved.Grid, display: false);
+        var titles = Assert.IsType<LinkTitles>(initial.LinkTitles);
+        titles.AddSite(9003, "Issues", """
+            {"Links":[{"ColumnName":"ClassB","SiteId":9004}],"Columns":[{"ColumnName":"ClassB","MultipleSelections":true}],
+             "ReadColumnAccessControls":[{"ColumnName":"ClassB","RecordUsers":["Owner"]}]}
+            """, 0, 202, 0, "[]");
+        titles.AddSite(9004, "Results", """{"ReadColumnAccessControls":[{"ColumnName":"NumA","RecordUsers":["Manager"]}]}""",
+            0, 202, 0, "[]");
+        var view = new ViewQuery(dbms, PleasanterTable.Results, saved.Query with { Filters = saved.LinkedFilters!(titles).ToArray() }, titles);
+        view.Authorize(settings, new(settings, 202, 0, "[]", 1), saved.Grid);
+        var sql = new ReadQuery(dbms, "Custom.Schema", true).ForView(PleasanterTable.Results, saved.Fields, view).Replace('`', '"');
+
+        Assert.True(titles.ProjectsMultiple(name));
+        Assert.Empty(titles.Joins(""));
+        Assert.Contains(expansion, sql);
+        Assert.Contains(aggregate, sql);
+        Assert.Contains(first, view.SortProjection);
+        Assert.Contains("(SELECT 1 FROM (SELECT 1 AS root)", view.FilterSql);
+        Assert.Contains(dbms == PleasanterDbms.MySql ? "LIMIT 1) IS NOT NULL" : "EXISTS (SELECT 1", view.FilterSql);
+        Assert.Contains("""linked0."Owner" = @user""", sql);
+        Assert.Contains("""linked1."Manager" = @user""", sql);
+        Assert.Contains("""JOIN "Custom.Schema"."Issues" linked0""", sql);
+        Assert.DoesNotContain("/*LINK_SCHEMA*/", sql);
+    }
+
+    [Theory]
     [InlineData(PleasanterDbms.PostgreSql, "ILIKE")]
     [InlineData(PleasanterDbms.SqlServer, "LIKE")]
     [InlineData(PleasanterDbms.MySql, "LIKE")]
