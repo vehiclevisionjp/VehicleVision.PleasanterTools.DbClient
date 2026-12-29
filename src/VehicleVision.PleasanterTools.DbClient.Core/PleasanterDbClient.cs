@@ -35,6 +35,10 @@ public sealed record PleasanterPage(IReadOnlyList<PleasanterRecord> Records, lon
 {
     public long? NextOffset { get; init; }
     public PleasanterPageStatus Status { get; init; } = PleasanterPageStatus.Ok;
+
+    /// <summary>権限とフィルタを適用した一覧全体の件数。件数を要求していない場合や一覧を取得できない場合は null。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? TotalCount { get; init; }
 }
 
 /// <summary>保存済みビューの簡易フィルタに使う Pleasanter General.json の値。</summary>
@@ -112,7 +116,31 @@ public sealed partial class PleasanterDbClient(
         int pageSize = 100,
         PleasanterTimeZone timeZone = PleasanterTimeZone.User,
         CancellationToken cancellationToken = default) =>
-        ReadAsync(user, siteId, columns, null, afterId, null, pageSize, timeZone, cancellationToken);
+        ReadPageAsync(user, siteId, columns, false, afterId, pageSize, timeZone, cancellationToken);
+
+    /// <summary>閲覧可能なレコードの次のページを取得し、指定に応じて一覧全体の件数を返す。</summary>
+    public Task<PleasanterPage> ReadPageAsync(
+        PleasanterUser user,
+        long siteId,
+        bool includeTotalCount,
+        long afterId = 0,
+        int pageSize = 100,
+        PleasanterTimeZone timeZone = PleasanterTimeZone.User,
+        CancellationToken cancellationToken = default) =>
+        ReadPageAsync(user, siteId, [], includeTotalCount, afterId, pageSize, timeZone, cancellationToken);
+
+    /// <summary>指定した追加項目と次のページを取得し、指定に応じて一覧全体の件数を返す。</summary>
+    public Task<PleasanterPage> ReadPageAsync(
+        PleasanterUser user,
+        long siteId,
+        IReadOnlyCollection<string> columns,
+        bool includeTotalCount,
+        long afterId = 0,
+        int pageSize = 100,
+        PleasanterTimeZone timeZone = PleasanterTimeZone.User,
+        CancellationToken cancellationToken = default) =>
+        ReadAsync(user, siteId, columns, null, afterId, null, pageSize, timeZone, cancellationToken,
+            includeTotalCount: includeTotalCount);
 
     /// <summary>レコード ID に読取り制御がある場合も、ID を使用せずに続きのページを取得する。</summary>
     public Task<PleasanterPage> ReadPageAtOffsetAsync(
@@ -123,7 +151,20 @@ public sealed partial class PleasanterDbClient(
         int pageSize = 100,
         PleasanterTimeZone timeZone = PleasanterTimeZone.User,
         CancellationToken cancellationToken = default) =>
-        ReadAsync(user, siteId, columns ?? [], null, 0, offset, pageSize, timeZone, cancellationToken);
+        ReadPageAtOffsetAsync(user, siteId, offset, false, columns, pageSize, timeZone, cancellationToken);
+
+    /// <summary>オフセットで次のページを取得し、指定に応じて一覧全体の件数を返す。</summary>
+    public Task<PleasanterPage> ReadPageAtOffsetAsync(
+        PleasanterUser user,
+        long siteId,
+        long offset,
+        bool includeTotalCount,
+        IReadOnlyCollection<string>? columns = null,
+        int pageSize = 100,
+        PleasanterTimeZone timeZone = PleasanterTimeZone.User,
+        CancellationToken cancellationToken = default) =>
+        ReadAsync(user, siteId, columns ?? [], null, 0, offset, pageSize, timeZone, cancellationToken,
+            includeTotalCount: includeTotalCount);
 
     /// <summary>列フィルタと並び順を指定して一覧を取得する。続きは同じ条件と NextOffset を指定する。</summary>
     public Task<PleasanterPage> ReadViewAsync(
@@ -134,10 +175,24 @@ public sealed partial class PleasanterDbClient(
         IReadOnlyCollection<string>? columns = null,
         int pageSize = 100,
         PleasanterTimeZone timeZone = PleasanterTimeZone.User,
+        CancellationToken cancellationToken = default) =>
+        ReadViewAsync(user, siteId, view, false, offset, columns, pageSize, timeZone, cancellationToken);
+
+    /// <summary>列フィルタと並び順を指定し、指定に応じて絞り込み後の件数を返す。</summary>
+    public Task<PleasanterPage> ReadViewAsync(
+        PleasanterUser user,
+        long siteId,
+        PleasanterView view,
+        bool includeTotalCount,
+        long offset = 0,
+        IReadOnlyCollection<string>? columns = null,
+        int pageSize = 100,
+        PleasanterTimeZone timeZone = PleasanterTimeZone.User,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(view);
-        return ReadAsync(user, siteId, columns ?? [], null, 0, offset, pageSize, timeZone, cancellationToken, view);
+        return ReadAsync(user, siteId, columns ?? [], null, 0, offset, pageSize, timeZone, cancellationToken,
+            view, includeTotalCount: includeTotalCount);
     }
 
     /// <summary>サイトに保存されたビューの列条件、並び順と一覧項目でページを取得する。</summary>
@@ -148,10 +203,23 @@ public sealed partial class PleasanterDbClient(
         long offset = 0,
         int pageSize = 100,
         PleasanterTimeZone timeZone = PleasanterTimeZone.User,
+        CancellationToken cancellationToken = default) =>
+        ReadSavedViewAsync(user, siteId, viewId, false, offset, pageSize, timeZone, cancellationToken);
+
+    /// <summary>保存済みビューのページを取得し、指定に応じて絞り込み後の件数を返す。</summary>
+    public Task<PleasanterPage> ReadSavedViewAsync(
+        PleasanterUser user,
+        long siteId,
+        int viewId,
+        bool includeTotalCount,
+        long offset = 0,
+        int pageSize = 100,
+        PleasanterTimeZone timeZone = PleasanterTimeZone.User,
         CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(viewId);
-        return ReadAsync(user, siteId, [], null, 0, offset, pageSize, timeZone, cancellationToken, savedViewId: viewId);
+        return ReadAsync(user, siteId, [], null, 0, offset, pageSize, timeZone, cancellationToken,
+            savedViewId: viewId, includeTotalCount: includeTotalCount);
     }
 
     /// <summary>指定されたレコードを取得する。レコードが存在しないか閲覧できない場合は null を返す。</summary>
@@ -179,7 +247,8 @@ public sealed partial class PleasanterDbClient(
         PleasanterTimeZone timeZone,
         CancellationToken cancellationToken,
         PleasanterView? view = null,
-        int? savedViewId = null)
+        int? savedViewId = null,
+        bool includeTotalCount = false)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(user.TenantId);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(user.UserId);
@@ -275,7 +344,7 @@ public sealed partial class PleasanterDbClient(
             }
             viewQuery.Authorize(settings, new(settings, user.UserId, department, groups, mask), savedView?.Grid, SearchDocuments);
             var storageZone = storedTimeZone ?? databaseTimeZone ?? RecordTimeConverter.ResolveDatabaseZone(databaseZone);
-            command.CommandText = query.ForView(table, fields, viewQuery);
+            command.CommandText = query.ForView(table, fields, viewQuery, includeTotalCount);
             AddParameter(command, "@viewSettings", DbType.String, settings);
             AddParameter(command, "@viewDept", DbType.Int32, department);
             AddParameter(command, "@viewGroups", DbType.String, groups);
@@ -288,7 +357,7 @@ public sealed partial class PleasanterDbClient(
         }
         else
         {
-            command.CommandText = recordId.HasValue ? query.ForRecord(table, fields) : query.For(table, fields);
+            command.CommandText = recordId.HasValue ? query.ForRecord(table, fields) : query.For(table, fields, includeTotalCount);
         }
 
         var referencedFields = viewQuery is null ? fields : fields.Concat(viewQuery.ExtendedColumns).Concat(viewQuery.AttachmentColumns)
@@ -339,6 +408,7 @@ public sealed partial class PleasanterDbClient(
         var gridRoles = RecordUser.All;
         var idColumn = table == PleasanterTable.Issues ? "IssueId" : "ResultId";
         var offsetPaging = offset.HasValue;
+        long? totalCount = null;
         while (await reader.ReadAsync(cancellationToken))
         {
             // LEFT JOIN はページに行がない場合もサイトの読取り可否を返す。
@@ -352,18 +422,19 @@ public sealed partial class PleasanterDbClient(
                 {
                     throw new InvalidOperationException("取得中にサイトの設定または利用者の権限が変更されました。");
                 }
-                return new([], null);
+                return new([], null) { TotalCount = ReadTotalCount() };
             }
 
             if (records.Count == pageSize)
             {
                 return offsetPaging
-                    ? new(records.AsReadOnly(), null) { NextOffset = rowsToSkip + records.Count }
-                    : new(records.AsReadOnly(), records[^1].Id);
+                    ? new(records.AsReadOnly(), null) { NextOffset = rowsToSkip + records.Count, TotalCount = totalCount }
+                    : new(records.AsReadOnly(), records[^1].Id) { TotalCount = totalCount };
             }
 
             if (access is null)
             {
+                totalCount = ReadTotalCount();
                 var settings = reader.GetString(6);
                 access = new(settings, user.UserId, reader.IsDBNull(7) ? 0 : reader.GetInt32(7),
                     reader.GetString(8), Convert.ToInt64(reader.GetValue(9)));
@@ -395,7 +466,9 @@ public sealed partial class PleasanterDbClient(
                 savedView?.Grid, gridRoles, viewQuery?.LinkTitles));
         }
 
-        return new(records.AsReadOnly(), null);
+        return new(records.AsReadOnly(), null) { TotalCount = totalCount };
+
+        long? ReadTotalCount() => includeTotalCount ? Convert.ToInt64(reader.GetValue(reader.GetOrdinal("TotalCount"))) : null;
     }
 
     internal static PleasanterRecord ProjectRecord(
