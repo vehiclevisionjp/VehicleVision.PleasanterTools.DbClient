@@ -9,6 +9,7 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
 {
     public Func<LinkTitles, IEnumerable<PleasanterColumnFilter>>? LinkedFilters { get; init; }
     public Func<LinkTitles, IReadOnlyList<PleasanterFilterGroup>>? LinkedGroups { get; init; }
+    public IReadOnlySet<string>? TrustedGrid { get; init; }
 
     private static readonly string[] UnsupportedOptions =
     [
@@ -18,16 +19,18 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
     ];
 
     public static SavedView? Load(
-        string settings, PleasanterTable table, int viewId, int userId, int deptId, string groupsJson, string userZone,
-        DateTimeOffset? now = null, int minimumTimeMilliseconds = 3, PleasanterQuickFilterOptions? quickFilterOptions = null)
+        string settings, PleasanterTable table, int? viewId, int userId, int deptId, string groupsJson, string userZone,
+        DateTimeOffset? now = null, int minimumTimeMilliseconds = 3, PleasanterQuickFilterOptions? quickFilterOptions = null,
+        RequestedView? request = null)
     {
         using var json = JsonDocument.Parse(settings);
         var root = json.RootElement;
-        var view = Array(Property(root, "Views"))
-            .Where(item => Property(item, "Id") is { ValueKind: JsonValueKind.Number } id
-                && id.TryGetInt32(out var candidate) && candidate == viewId)
-            .SingleOrDefault();
-        if (view.ValueKind == JsonValueKind.Undefined || !CanUse(view, userId, deptId, groupsJson))
+        var view = viewId.HasValue
+            ? Array(Property(root, "Views"))
+                .SingleOrDefault(item => Property(item, "Id") is { ValueKind: JsonValueKind.Number } id
+                    && id.TryGetInt32(out var candidate) && candidate == viewId)
+            : default;
+        if (viewId.HasValue && (view.ValueKind == JsonValueKind.Undefined || !CanUse(view, userId, deptId, groupsJson)))
         {
             return null;
         }
@@ -42,48 +45,70 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
         {
             configuredColumns = Property(root, "GridColumns");
         }
-        var grid = configuredColumns.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null
+        var defaultGrid = configuredColumns.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null
             ? DefaultGrid(table)
             : Array(configuredColumns).Select(item => item.GetString() ?? throw new JsonException("一覧項目名が空です。")).ToArray();
+        var trustedGrid = defaultGrid.ToHashSet(StringComparer.Ordinal);
+        var requested = request?.Definition ?? default;
+        var requestGrid = Property(requested, "GridColumns");
+        var grid = requestGrid.ValueKind == JsonValueKind.Array
+            ? Array(requestGrid).Select(item => item.GetString()!).ToArray()
+            : defaultGrid;
         var id = table == PleasanterTable.Issues ? "IssueId" : "ResultId";
         var projected = grid.ToHashSet(StringComparer.Ordinal);
         var links = ReadLinks(root);
-        var negatives = Property(root, "UseNegativeFilters").ValueKind == JsonValueKind.True
-            ? Array(Property(view, "ColumnFilterNegatives")).Select(item => item.GetString()).ToHashSet(StringComparer.Ordinal)
-            : [];
-        var savedFilters = ReadFilterTree(Property(view, "ColumnFilterHash"), "", negatives);
-        var leaves = savedFilters.SelectMany(Leaves).ToArray();
-        var sorts = Object(Property(view, "ColumnSorterHash")).Select(ReadSort).OfType<PleasanterSort>().ToArray();
+        var allowNegation = Property(root, "UseNegativeFilters").ValueKind == JsonValueKind.True;
+        var savedNegatives = ReadNegatives(view, allowNegation, strict: false);
+        var requestNegatives = ReadNegatives(requested, allowNegation, strict: true);
+        var filters = ReadFilterTree(view, savedNegatives, strict: false);
+        var requestedFilters = ReadFilterTree(requested, requestNegatives, strict: true);
+        var mergedFilters = MergeByName(requestedFilters, filters, entry => entry.Name).ToArray();
+        var leaves = mergedFilters.SelectMany(Leaves).ToArray();
+        var requestSorts = Object(Property(requested, "ColumnSorterHash")).Select(ReadSort).OfType<PleasanterSort>();
+        var savedSorts = Object(Property(view, "ColumnSorterHash")).Select(ReadSort).OfType<PleasanterSort>();
+        var sorts = MergeByName(requestSorts, savedSorts, item => item.Column).ToArray();
         var joined = grid.Concat(leaves.Select(filter => filter.Name)).Concat(sorts.Select(sort => sort.Column))
             .Where(name => name.Contains(',')).Distinct(StringComparer.Ordinal)
             .ToDictionary(name => name, name => LinkedField.Parse(name, links), StringComparer.Ordinal);
+        if (requestGrid.ValueKind == JsonValueKind.Array)
+        {
+            var enabled = ExtendedColumn.ReadSettings(root).Enabled;
+            if (grid.Any(name => !trustedGrid.Contains(name)
+                && !enabled.Contains(joined.TryGetValue(name, out var field) ? field.Source.Name : name)
+                && ViewQuery.StandardKind(table, name) is null
+                && !(table == PleasanterTable.Issues && name == "RemainingWorkValue")))
+            {
+                throw new ArgumentException("View JSON の一覧にはサイトで有効な項目を指定してください。", "viewJson");
+            }
+        }
         var fields = grid.Distinct(StringComparer.Ordinal)
             .Where(name => name != id && name is not ("Title" or "CreatedTime" or "UpdatedTime"))
             .Select(name => joined.TryGetValue(name, out var target) ? ExtendedColumn.FromJoined(target)
                 : ExtendedColumn.ParseGridColumn(table, name, links.ContainsKey(name))).ToArray();
-        var searchTypes = CloneElement(Property(view, "ColumnFilterSearchTypes"));
         var relativeDates = new RelativeDates(userZone, now ?? DateTimeOffset.UtcNow, minimumTimeMilliseconds);
-        var top = savedFilters.Where(filter => filter.Children is null).ToArray();
-        var groups = savedFilters.Where(filter => filter.Children is not null).ToArray();
+        var top = mergedFilters.Where(filter => filter.Children is null).ToArray();
+        var groups = mergedFilters.Where(filter => filter.Children is not null).ToArray();
         var deferredGroups = groups.SelectMany(Leaves).Any(filter => joined.ContainsKey(filter.Name));
         var rootSettings = deferredGroups ? root.Clone() : root;
         return new(new()
         {
             Filters = top.Select(filter => ReadLeaf(filter, null)).OfType<PleasanterColumnFilter>().ToArray(),
-            FilterGroups = ReadGroups(groups, null), Sorts = sorts, Search = ReadSearch(root, view),
-            QuickFilters = ReadQuickFilters(root, view, table, userId, negatives, relativeDates, quickFilterOptions),
+            FilterGroups = ReadGroups(groups, null), Sorts = sorts, Search = ReadSearch(root, requested) ?? ReadSearch(root, view),
+            QuickFilters = MergeQuickFilters(
+                ReadQuickFilters(root, requested, table, userId, requestNegatives, relativeDates, quickFilterOptions),
+                ReadQuickFilters(root, view, table, userId, savedNegatives, relativeDates, quickFilterOptions)),
             LinkColumns = links, JoinedFields = joined
         }, projected, fields)
         {
             LinkedFilters = !top.Any(filter => joined.ContainsKey(filter.Name)) ? null
                 : titles => top.Where(filter => joined.ContainsKey(filter.Name)).Select(filter => ReadLeaf(filter, titles))
                     .OfType<PleasanterColumnFilter>().ToArray(),
-            LinkedGroups = deferredGroups ? titles => ReadGroups(groups, titles) : null
+            LinkedGroups = deferredGroups ? titles => ReadGroups(groups, titles) : null,
+            TrustedGrid = trustedGrid
         };
 
         PleasanterColumnFilter? ReadLeaf(FilterEntry filter, LinkTitles? titles)
         {
-            var mode = Property(searchTypes, filter.Name);
             PleasanterColumnFilter? parsed;
             if (joined.TryGetValue(filter.Name, out var field))
             {
@@ -92,13 +117,17 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
                     return null;
                 }
                 using var target = JsonDocument.Parse(titles.Settings(field.SiteId));
-                parsed = ReadFilter(target.RootElement, table, field.Name, filter.Value, mode,
-                    relativeDates, link: null, field.Storage.Name, field.Storage.Kind);
+                parsed = ReadFilter(target.RootElement, table, field.Name, filter.Value, filter.SearchType,
+                    relativeDates, link: null, field.Storage.Name, field.Storage.Kind, requireTextSearchType: filter.Required);
             }
             else
             {
-                parsed = ReadFilter(rootSettings, table, filter.Name, filter.Value, mode, relativeDates,
-                    links.GetValueOrDefault(filter.Name), filter.Name);
+                parsed = ReadFilter(rootSettings, table, filter.Name, filter.Value, filter.SearchType, relativeDates,
+                    links.GetValueOrDefault(filter.Name), filter.Name, requireTextSearchType: filter.Required);
+            }
+            if (parsed is null && filter.Required)
+            {
+                throw new JsonException("View JSON の列フィルタに値がありません。");
             }
             return parsed is null ? null : parsed with { Negated = filter.Negated };
         }
@@ -111,7 +140,39 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
             .Where(group => group.Filters.Count > 0 || group.Groups.Count > 0).ToArray();
     }
 
-    private sealed record FilterEntry(string Name, JsonElement Value, bool Negated, FilterEntry[]? Children);
+    private sealed record FilterEntry(
+        string Name, JsonElement Value, JsonElement SearchType, bool Negated, string Path, bool Required, FilterEntry[]? Children);
+
+    private static IEnumerable<T> MergeByName<T>(IEnumerable<T> preferred, IEnumerable<T> defaults, Func<T, string> name)
+    {
+        var requested = preferred.ToArray();
+        var keys = requested.Select(name).ToHashSet(StringComparer.Ordinal);
+        return requested.Concat(defaults.Where(item => !keys.Contains(name(item))));
+    }
+
+    private static SavedQuickFilters? MergeQuickFilters(SavedQuickFilters? preferred, SavedQuickFilters? defaults) =>
+        preferred is null ? defaults : defaults is null ? preferred : preferred with
+        {
+            NegateIncomplete = preferred.NegateIncomplete ?? defaults.NegateIncomplete,
+            NegateOwn = preferred.NegateOwn ?? defaults.NegateOwn,
+            NegateDelay = preferred.NegateDelay ?? defaults.NegateDelay,
+            NegateOverdue = preferred.NegateOverdue ?? defaults.NegateOverdue,
+            NearCompletion = preferred.NearCompletion ?? defaults.NearCompletion
+        };
+
+    private static HashSet<string?> ReadNegatives(JsonElement view, bool allowed, bool strict)
+    {
+        if (!allowed && !strict)
+        {
+            return [];
+        }
+        var entries = Array(Property(view, "ColumnFilterNegatives")).Select(item => item.GetString()).ToHashSet(StringComparer.Ordinal);
+        if (!allowed && strict && entries.Count > 0)
+        {
+            throw new NotSupportedException("View JSON で否定条件を使うには、サイトの否定フィルタを有効にしてください。");
+        }
+        return allowed ? entries : [];
+    }
 
     private static SavedQuickFilters? ReadQuickFilters(
         JsonElement site, JsonElement view, PleasanterTable table, int userId, IReadOnlySet<string?> negatives,
@@ -165,28 +226,73 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
 
     private static IEnumerable<FilterEntry> Leaves(FilterEntry entry) => entry.Children is null ? [entry] : entry.Children.SelectMany(Leaves);
 
-    private static FilterEntry[] ReadFilterTree(JsonElement filters, string prefix, IReadOnlySet<string?> negatives, int depth = 0)
+    private static FilterEntry[] ReadFilterTree(JsonElement view, IReadOnlySet<string?> negatives, bool strict)
     {
-        if (depth > 32)
+        var searchTypes = Property(view, "ColumnFilterSearchTypes");
+        var entries = ReadEntries(Property(view, "ColumnFilterHash"), "", 0);
+        if (strict)
         {
-            throw new NotSupportedException("保存済みビューの条件グループが深すぎます。");
-        }
-        return Object(filters).Where(filter => HasValue(filter.Value)).Select(filter =>
-        {
-            var path = prefix + filter.Name;
-            if (!filter.Name.StartsWith("or_", StringComparison.Ordinal) && !filter.Name.StartsWith("and_", StringComparison.Ordinal))
+            var leaves = entries.SelectMany(Leaves).ToArray();
+            var paths = leaves.Select(item => item.Path).ToHashSet(StringComparer.Ordinal);
+            foreach (var flag in new[] { "Incomplete", "Own", "NearCompletionTime", "Delay", "Overdue" })
             {
-                return new FilterEntry(filter.Name, filter.Value.Clone(), negatives.Contains(path), null);
+                if (Property(view, flag).ValueKind == JsonValueKind.True)
+                {
+                    paths.Add("ViewFilters_" + flag);
+                }
             }
-            using var json = filter.Value.ValueKind == JsonValueKind.String ? JsonDocument.Parse(filter.Value.GetString()!) : null;
-            return new(filter.Name, default, false, ReadFilterTree(json?.RootElement ?? filter.Value, path + "\\", negatives, depth + 1));
-        }).ToArray();
+            var columns = leaves.Select(item => item.Name).ToHashSet(StringComparer.Ordinal);
+            if (negatives.Except(paths).Any() || Object(searchTypes).Any(entry => !columns.Contains(entry.Name)))
+            {
+                throw new JsonException("View JSON の否定または検索方式に対応する条件がありません。");
+            }
+        }
+        return entries;
+
+        FilterEntry[] ReadEntries(JsonElement filters, string prefix, int depth)
+        {
+            if (depth > 32)
+            {
+                throw new NotSupportedException("ビューの条件グループが深すぎます。");
+            }
+            if (strict && filters.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Object))
+            {
+                throw new JsonException("View JSON の条件グループにはオブジェクトを指定してください。");
+            }
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            return Object(filters).Where(filter => strict || HasValue(filter.Value) || filter.Value.ValueKind == JsonValueKind.False)
+                .Select(filter =>
+                {
+                    if (strict && (string.IsNullOrWhiteSpace(filter.Name) || filter.Name.Contains('\\') || !names.Add(filter.Name)))
+                    {
+                        throw new JsonException("View JSON のフィルタ名が正しくありません。");
+                    }
+                    var path = prefix + filter.Name;
+                    if (!filter.Name.StartsWith("or_", StringComparison.Ordinal) && !filter.Name.StartsWith("and_", StringComparison.Ordinal))
+                    {
+                        if (strict && (!HasValue(filter.Value) && filter.Value.ValueKind != JsonValueKind.False
+                            || filter.Value.ValueKind == JsonValueKind.Object))
+                        {
+                            throw new JsonException("View JSON の列フィルタの値が正しくありません。");
+                        }
+                        return new FilterEntry(filter.Name, filter.Value.Clone(), CloneElement(Property(searchTypes, filter.Name)),
+                            negatives.Contains(path), path, strict, null);
+                    }
+                    using var json = filter.Value.ValueKind == JsonValueKind.String ? JsonDocument.Parse(filter.Value.GetString()!) : null;
+                    var children = ReadEntries(json?.RootElement ?? filter.Value, path + "\\", depth + 1);
+                    if (strict && children.Length == 0)
+                    {
+                        throw new JsonException("View JSON に空の条件グループは指定できません。");
+                    }
+                    return new(filter.Name, default, default, false, path, strict, children);
+                }).ToArray();
+        }
     }
 
     private static SavedSearch? ReadSearch(JsonElement site, JsonElement view)
     {
         var text = Property(view, "Search");
-        if (!HasValue(text))
+        if (!HasValue(text) || (text.ValueKind == JsonValueKind.String && string.IsNullOrWhiteSpace(text.GetString())))
         {
             return null;
         }
@@ -298,10 +404,15 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
     };
 
     private static PleasanterColumnFilter? ReadFilter(JsonElement settings, PleasanterTable table, string name, JsonElement storedValue,
-        JsonElement searchType, RelativeDates relativeDates, SavedLink? link, string storageName, string? storageKind = null)
+        JsonElement searchType, RelativeDates relativeDates, SavedLink? link, string storageName, string? storageKind = null,
+        bool requireTextSearchType = false)
     {
         var kind = storageKind ?? ViewQuery.StandardKind(table, name) ?? ExtendedColumn.Parse(name).Kind;
         var text = kind is "Text" or "Class" or "Description";
+        if (!text && requireTextSearchType && HasValue(searchType))
+        {
+            throw new NotSupportedException("View JSON の文字列検索タイプは文字列項目に指定してください。");
+        }
         var isLink = link is not null;
         var multipleSelection = link?.Multiple == true
             || text && Property(Column(settings, storageName), "MultipleSelections").ValueKind == JsonValueKind.True;
@@ -345,16 +456,26 @@ internal sealed record SavedView(PleasanterView Query, HashSet<string> Grid, Ext
                 ? (PleasanterFilterOperator.Equal, true)
                 : (PleasanterFilterOperator.Contains, multipleLink);
         }
-        return mode.ToString().ToLowerInvariant() switch
+        if (!TryTextOperator(mode, out var info))
         {
-            "1" or "partialmatch" => (PleasanterFilterOperator.Contains, hasChoices),
-            "2" or "exactmatch" => (PleasanterFilterOperator.Equal, hasChoices),
-            "3" or "forwardmatch" => (PleasanterFilterOperator.StartsWith, hasChoices),
+            throw new NotSupportedException("ビューの文字列検索タイプを解釈できません。");
+        }
+        return (info.Operator, info.Multiple || hasChoices);
+    }
+
+    internal static bool TryTextOperator(JsonElement mode, out (PleasanterFilterOperator Operator, bool Multiple) info)
+    {
+        info = mode.ToString().ToLowerInvariant() switch
+        {
+            "1" or "partialmatch" => (PleasanterFilterOperator.Contains, false),
+            "2" or "exactmatch" => (PleasanterFilterOperator.Equal, false),
+            "3" or "forwardmatch" => (PleasanterFilterOperator.StartsWith, false),
             "11" or "partialmatchmultiple" => (PleasanterFilterOperator.Contains, true),
             "12" or "exactmatchmultiple" => (PleasanterFilterOperator.Equal, true),
             "13" or "forwardmatchmultiple" => (PleasanterFilterOperator.StartsWith, true),
-            _ => throw new NotSupportedException("保存済みビューの文字列検索タイプを解釈できません。")
+            _ => (PleasanterFilterOperator.IsBlank, false)
         };
+        return info.Operator != PleasanterFilterOperator.IsBlank;
     }
 
     private static PleasanterFilterValue[] ReadLinkConditions(

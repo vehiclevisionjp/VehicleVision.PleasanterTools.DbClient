@@ -108,9 +108,14 @@ internal sealed partial class ExtendedColumn
     public static SiteColumns ReadSettings(string siteSettings)
     {
         using var json = JsonDocument.Parse(siteSettings);
+        return ReadSettings(json.RootElement);
+    }
+
+    internal static SiteColumns ReadSettings(JsonElement siteSettings)
+    {
         var enabled = new HashSet<string>(StringComparer.Ordinal);
         var numericSettings = new Dictionary<string, NumericColumnSettings>(StringComparer.Ordinal);
-        foreach (var property in json.RootElement.EnumerateObject())
+        foreach (var property in siteSettings.EnumerateObject())
         {
             if (property.Name.Equals("EditorColumnHash", StringComparison.OrdinalIgnoreCase)
                 && property.Value.ValueKind == JsonValueKind.Object)

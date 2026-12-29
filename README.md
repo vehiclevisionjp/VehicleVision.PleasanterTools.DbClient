@@ -97,7 +97,26 @@ var page = await client.ReadViewAsync(
 
 並び順は `Sorts` の指定順です。標準 API と同様に、未指定の更新日時とレコード ID を降順で補います。続きは同じ条件で `NextOffset` を渡してください。ケース比較や文字列順の結果は接続先 DB の照合順序に従います。タイトルの並び替えには `Items.ReferenceId` と `Items.Title` の SELECT 権限が必要です。
 
-条件列は利用者が全レコードで読める項目に限ります。OR や否定を含む条件に閲覧できない列がある場合は一覧取得を拒否します。リンク先の項目や全文検索は保存済みビューから指定できます。任意の API `View` JSON を送る場合は標準 API を使ってください。 [Pleasanter の列フィルタとソート](https://www.pleasanter.org/ja/manual/developers-guide/json-data-layout/api-view/)
+条件列は利用者が全レコードで読める項目に限ります。OR や否定を含む条件に閲覧できない列がある場合は一覧取得を拒否します。リンク先の項目や全文検索は、保存済みビューまたは `ReadViewJsonAsync` から指定できます。 [Pleasanter の列フィルタとソート](https://www.pleasanter.org/ja/manual/developers-guide/json-data-layout/api-view/)
+
+### View JSON を指定した一覧取得
+
+```csharp
+var page = await client.ReadViewJsonAsync(
+    new PleasanterUser(TenantId: 1, UserId: 42), siteId: 12345, viewJson: """
+    {
+      "GridColumns": ["ResultId", "Title", "Status"],
+      "ColumnFilterHash": {"Status": [100, 200]},
+      "ColumnSorterHash": {"Title": "asc"}
+    }
+    """);
+```
+
+標準 API のリクエストから `View` の内容だけを渡します。使用できるプロパティは `ColumnFilterHash`、`ColumnFilterSearchTypes`、`ColumnFilterNegatives`、`ColumnSorterHash`、`GridColumns`、`Search`、および `Incomplete`、`Own`、`NearCompletionTime`、`Delay`、`Overdue` です。指定に応じて `NextOffset` と `includeTotalCount` を使えます。
+
+`savedViewId` を指定すると、閲覧可能な保存済みビューと組み合わせられます。リクエストと同じ名前の列条件や OR・AND グループを置き換え、残る保存済み条件は元の検索方式・否定と共に適用します。ソートはリクエストの順を先に適用し、重複しない保存済みのソートを続けます。リクエストに表示列または空白以外の検索語を指定すると、それぞれ保存済み設定を置き換えます。簡易フィルタはどちらかが有効なら適用します。同じ簡易フィルタが両方にある場合はリクエストの否定設定を使います。
+
+結果は DbClient の `PleasanterPage` 形式です。応答形式の指定、セッションの引き継ぎ、任意 SQL・スクリプトなどの未対応プロパティや解釈できない値はエラーになります。表示列の省略時は保存済みビューまたはサイトの一覧設定を使います。リクエストで追加項目を表示するには、サイトの設定で有効にしてください。 [Pleasanter の View 仕様](https://www.pleasanter.org/ja/manual/developers-guide/json-data-layout/api-view/)
 
 ### 保存済みビュー
 
