@@ -195,6 +195,26 @@ public sealed partial class PleasanterDbClient(
             view, includeTotalCount: includeTotalCount);
     }
 
+    /// <summary>標準 API の View JSON に含まれる一覧条件を指定してページを取得する。</summary>
+    public Task<PleasanterPage> ReadViewJsonAsync(
+        PleasanterUser user,
+        long siteId,
+        string viewJson,
+        int? savedViewId = null,
+        long offset = 0,
+        int pageSize = 100,
+        PleasanterTimeZone timeZone = PleasanterTimeZone.User,
+        bool includeTotalCount = false,
+        CancellationToken cancellationToken = default)
+    {
+        if (savedViewId is int id)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(id, nameof(savedViewId));
+        }
+        return ReadAsync(user, siteId, [], null, 0, offset, pageSize, timeZone, cancellationToken,
+            savedViewId: savedViewId, includeTotalCount: includeTotalCount, requestedView: RequestedView.Parse(viewJson));
+    }
+
     /// <summary>サイトに保存されたビューの列条件、並び順と一覧項目でページを取得する。</summary>
     public Task<PleasanterPage> ReadSavedViewAsync(
         PleasanterUser user,
@@ -248,7 +268,8 @@ public sealed partial class PleasanterDbClient(
         CancellationToken cancellationToken,
         PleasanterView? view = null,
         int? savedViewId = null,
-        bool includeTotalCount = false)
+        bool includeTotalCount = false,
+        RequestedView? requestedView = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(user.TenantId);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(user.UserId);
@@ -284,7 +305,7 @@ public sealed partial class PleasanterDbClient(
         await connection.OpenAsync(cancellationToken);
         await using var command = connection.CreateCommand();
 
-        if (viewQuery is not null || savedViewId.HasValue)
+        if (viewQuery is not null || savedViewId.HasValue || requestedView is not null)
         {
             await using var contextCommand = connection.CreateCommand();
             contextCommand.CommandText = query.ForViewContext(table);
@@ -301,10 +322,10 @@ public sealed partial class PleasanterDbClient(
             var databaseZone = context.IsDBNull(4) ? "" : context.GetString(4);
             var userZone = context.GetString(5);
             await context.DisposeAsync();
-            if (savedViewId is int viewId)
+            if (savedViewId.HasValue || requestedView is not null)
             {
-                savedView = SavedView.Load(settings, table, viewId, user.UserId, department, groups, userZone,
-                    DateTimeOffset.UtcNow, RelativeDateMinimumTimeMilliseconds, QuickFilterOptions);
+                savedView = SavedView.Load(settings, table, savedViewId, user.UserId, department, groups, userZone,
+                    DateTimeOffset.UtcNow, RelativeDateMinimumTimeMilliseconds, QuickFilterOptions, requestedView);
                 if (savedView is null)
                 {
                     return NotFound;
@@ -342,7 +363,7 @@ public sealed partial class PleasanterDbClient(
                     viewQuery = new(dbms, table, complete, titles);
                 }
             }
-            viewQuery.Authorize(settings, new(settings, user.UserId, department, groups, mask), savedView?.Grid, SearchDocuments);
+            viewQuery.Authorize(settings, new(settings, user.UserId, department, groups, mask), savedView?.TrustedGrid, SearchDocuments);
             var storageZone = storedTimeZone ?? databaseTimeZone ?? RecordTimeConverter.ResolveDatabaseZone(databaseZone);
             command.CommandText = query.ForView(table, fields, viewQuery, includeTotalCount);
             AddParameter(command, "@viewSettings", DbType.String, settings);
