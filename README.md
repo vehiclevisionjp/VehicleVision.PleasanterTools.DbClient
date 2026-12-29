@@ -129,6 +129,8 @@ var page = await client.ReadSavedViewAsync(
 
 DB の読取り用ロールには、経路上の分類列に加え、`Links.SourceId`、`Links.DestinationId`、経路上のテーブルのレコード ID・サイト ID と参照する列の SELECT 権限が必要です。レコード内の担当者などを使う項目権限がある場合は、その担当者列も参照します。
 
+複数選択の分類項目を含む経路も指定できます。この場合、該当項目の値は `Fields` に型付きの一覧として入ります。保存された選択順で各経路をたどり、リンク先で読める値だけを並べます。読める値が一つもない項目は省略します。列のフィルタは読める値のいずれかに一致すれば成立し、ソートは最初に読める値を使います。複数のリンク先が一致しても、一覧に返る元レコードは一件です。標準 API の一覧では複数選択リンク先の任意項目に値が入らないため、この取得方式は DbClient の拡張です。 [Pleasanter の複数選択リンク先を一覧に表示する際の制約](https://www.pleasanter.org/ja/manual/FAQ/grid/faq-do-not-show-destination-value/)
+
 ビューに保存された検索キーワードは、テーブルの検索方式に従って既存の `Items` の検索データに適用します。全文検索を選んだテーブルでは PostgreSQL の `pg_trgm`、SQL Server の全文検索、MySQL の FULLTEXT インデックスが必要です。並び順や返却項目はビューに従います。
 
 レコード検索には Pleasanter が作成した検索データを使います。項目の読取り権限や検索対象の設定を変更したら、Pleasanter で検索インデックスを再構築してください。DB の読み取り用ロールには `Items.ReferenceId` と、検索方式に応じて `Items.FullText` または `Items.Title` の参照権限が必要です。横断検索には Pleasanter の画面を利用してください。 [検索方式](https://www.pleasanter.org/ja/manual/managers-guide/manage-table/search/table-management-search-type/) · [検索データの設定](https://www.pleasanter.org/ja/manual/managers-guide/manage-table/search/fulltext-settings/)
