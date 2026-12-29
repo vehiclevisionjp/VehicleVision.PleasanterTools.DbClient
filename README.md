@@ -178,6 +178,32 @@ var attachment = await client.ReadAttachmentAsync(
 
 ファイル本体はメモリに読み込みます。DB 外にあるファイルや本文・説明・コメントに貼り付けた画像には標準 API を、ストリーミングには Pleasanter のダウンロード機能を利用してください。DB ロールには添付項目の列と `Binaries` の `BinaryId`、`ReferenceId`、`TenantId`、`BinaryType`、`Guid`、`FileName`、`Size`、`ContentType`、`Bin` の SELECT 権限が必要です。 [Pleasanter の添付ファイル取得](https://pleasanter.org/ja/manual/developers-guide/api/table-operations/api-attachment-get/)
 
+## 応答の表示形式
+
+`ReadFormattedPageAsync` と `ReadFormattedRecordAsync` は、通常の型付きの結果に加えて、指定した形式の列を `ApiData` に返します。列を指定すると、その中で読み取れる列が `ApiData` に入ります。列を省略した通常一覧・個別取得では ID・タイトル・作成日時・更新日時を使い、保存済みビューではその一覧項目を使います。通常一覧では `view` に列条件、`savedViewId` に保存済みビュー ID を指定できます。
+
+```csharp
+var page = await client.ReadFormattedPageAsync(
+    new(tenantId, userId), siteId,
+    new()
+    {
+        Format = PleasanterResponseFormat.KeyValues,
+        KeyDisplay = PleasanterKeyDisplay.LabelText,
+        ValueDisplay = PleasanterValueDisplay.Text,
+        ColumnOverrides = new Dictionary<string, PleasanterColumnDisplay>
+        {
+            ["NumA"] = new(PleasanterKeyDisplay.ColumnName, PleasanterValueDisplay.Value)
+        }
+    },
+    columns: ["ResultId", "Title", "ClassA", "NumA", "Owner"]);
+```
+
+- `Item` は列名をキーとし、分類・数値・日付などの拡張項目を `ClassHash`・`NumHash`・`DateHash` などにまとめます。数値はサイトの設定で丸めます。元レコードから取得する列のデータを対象とし、リンク先項目や API の `ApiVersion`、`ItemTitle` は含めません。
+- `KeyValues` のキーは列名かサイトで設定された表示名です。表示名が未設定の場合は列名を使い、同じキーの列が重なった場合は先に指定された閲覧可能な列を使います。値は `Value`（保存値）、`DisplayValue`（選択肢や利用者の表示名）、`Text`（単位や日付書式を含む文字列）から選びます。表示形式は列ごとに上書きできます。
+- 数値の `Value` と `DisplayValue` は、既存の型付き `Fields` が丸められる場合も保存時の精度を返します。`Culture` に日付・数値の表示に使うカルチャを指定できます。空の日付の `Item` と日付項目の `Value` は標準 API と同じ既定日を返し、型付き `Fields` では `null` を維持します。`ApiData` の日時型はオフセットなしです。UTC の日時に標準 API が付ける `Z` はサーバーの設定により異なります。
+- 静的な選択肢の表示に対応します。リンク先項目は保存済みビューの権限適用済みの値を使い、リンクや動的な選択肢の表示名を、この形式指定だけで取得することはできません。管理者・担当者・作成者・更新者を表示名で返す場合、接続の読取り用ロールに `Users.Name` の SELECT 権限が必要です。
+- 閲覧権限のない列は形式に関わらず省略します。 [Pleasanter の ApiDataType](https://www.pleasanter.org/ja/manual/developers-guide/json-data-layout/api-view/api-view-apidatatype/)
+
 参照（2026-12-28） [Pleasanter のアクセス制御](https://pleasanter.org/ja/manual/users-guide/access-control/access-controls/) · [SQL Server のスナップショット設定](https://learn.microsoft.com/en-us/sql/t-sql/statements/alter-database-transact-sql-set-options) · [SQL Server の CURRENT_TIMEZONE_ID](https://learn.microsoft.com/en-us/sql/t-sql/functions/current-timezone-id-transact-sql) · [PostgreSQL のタイムゾーン設定](https://www.postgresql.org/docs/current/runtime-config-client.html)
 
 参照（2026-12-28） [Pleasanter の項目拡張](https://pleasanter.org/ja/manual/products-info/enterprise-edition/columns-expansion/) · [PostgreSQL の COLUMNS](https://www.postgresql.org/docs/current/infoschema-columns.html) · [SQL Server の COLUMNS](https://learn.microsoft.com/en-us/sql/relational-databases/system-information-schema-views/columns-transact-sql) · [MySQL の COLUMNS](https://dev.mysql.com/doc/refman/8.0/en/information-schema-columns-table.html) · [MySQL の JSON_TABLE](https://dev.mysql.com/doc/refman/8.0/en/json-table-functions.html)
