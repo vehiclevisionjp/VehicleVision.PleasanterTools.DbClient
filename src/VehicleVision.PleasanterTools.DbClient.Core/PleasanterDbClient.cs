@@ -29,6 +29,10 @@ public sealed record PleasanterRecord(
         new ReadOnlyDictionary<string, object?>(new Dictionary<string, object?>());
 
     public IReadOnlyDictionary<string, object?> Fields { get; init; } = EmptyFields;
+
+    /// <summary>表示形式を指定した取得で返す、閲覧権限を適用済みの列。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyDictionary<string, object?>? ApiData { get; init; }
 }
 
 public sealed record PleasanterPage(IReadOnlyList<PleasanterRecord> Records, long? NextAfterId)
@@ -269,6 +273,7 @@ public sealed partial class PleasanterDbClient(
         PleasanterView? view = null,
         int? savedViewId = null,
         bool includeTotalCount = false,
+        PleasanterResponseOptions? response = null,
         RequestedView? requestedView = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(user.TenantId);
@@ -298,7 +303,12 @@ public sealed partial class PleasanterDbClient(
             throw new InvalidOperationException("DB 直結クライアントはアンビエントトランザクションの外で呼び出してください。");
         }
 
-        var fields = columns.Distinct(StringComparer.Ordinal).Select(ExtendedColumn.Parse).ToArray();
+        var idColumn = table == PleasanterTable.Issues ? "IssueId" : "ResultId";
+        var fields = response is null
+            ? columns.Distinct(StringComparer.Ordinal).Select(ExtendedColumn.Parse).ToArray()
+            : savedViewId.HasValue ? [] : columns.Distinct(StringComparer.Ordinal)
+                .Where(name => name != idColumn && name is not ("Title" or "CreatedTime" or "UpdatedTime"))
+                .Select(name => ExtendedColumn.ParseGridColumn(table, name)).ToArray();
         var viewQuery = view is null ? null : new ViewQuery(dbms, table, view);
         SavedView? savedView = null;
         await using var connection = createConnection();
@@ -427,9 +437,10 @@ public sealed partial class PleasanterDbClient(
         ExtendedColumn.SiteColumns? siteColumns = null;
         ColumnReadAccess? access = null;
         var gridRoles = RecordUser.All;
-        var idColumn = table == PleasanterTable.Issues ? "IssueId" : "ResultId";
         var offsetPaging = offset.HasValue;
+        var hasMore = false;
         long? totalCount = null;
+        ReadResponseShape? shape = null;
         while (await reader.ReadAsync(cancellationToken))
         {
             // LEFT JOIN はページに行がない場合もサイトの読取り可否を返す。
@@ -448,9 +459,8 @@ public sealed partial class PleasanterDbClient(
 
             if (records.Count == pageSize)
             {
-                return offsetPaging
-                    ? new(records.AsReadOnly(), null) { NextOffset = rowsToSkip + records.Count, TotalCount = totalCount }
-                    : new(records.AsReadOnly(), records[^1].Id) { TotalCount = totalCount };
+                hasMore = true;
+                break;
             }
 
             if (access is null)
@@ -459,6 +469,10 @@ public sealed partial class PleasanterDbClient(
                 var settings = reader.GetString(6);
                 access = new(settings, user.UserId, reader.IsDBNull(7) ? 0 : reader.GetInt32(7),
                     reader.GetString(8), Convert.ToInt64(reader.GetValue(9)));
+                if (response is not null)
+                {
+                    shape = new(response, columns, settings);
+                }
                 if (savedView is not null)
                 {
                     gridRoles = access.GridRecordUsers(savedView.Grid);
@@ -481,10 +495,20 @@ public sealed partial class PleasanterDbClient(
 
             timeConverter ??= GetRecordTimeConverter(reader, timeZone);
             records.Add(ProjectRecord(reader, idColumn, fields, siteColumns, timeConverter, access,
-                savedView?.Grid, gridRoles, viewQuery?.LinkTitles));
+                savedView?.Grid, gridRoles, viewQuery?.LinkTitles, shape));
         }
 
-        return new(records.AsReadOnly(), null) { TotalCount = totalCount };
+        if (shape is not null)
+        {
+            await reader.DisposeAsync();
+            var userNames = await ReadResponseUserNamesAsync(connection, user.TenantId, shape.UserIds, cancellationToken);
+            shape.Apply(records, userNames);
+        }
+        return new(records.AsReadOnly(), hasMore && !offsetPaging ? records[^1].Id : null)
+        {
+            NextOffset = hasMore && offsetPaging ? rowsToSkip + records.Count : null,
+            TotalCount = totalCount
+        };
 
         long? ReadTotalCount() => includeTotalCount ? Convert.ToInt64(reader.GetValue(reader.GetOrdinal("TotalCount"))) : null;
     }
@@ -493,6 +517,7 @@ public sealed partial class PleasanterDbClient(
         DbDataReader reader, string idColumn, IReadOnlyList<ExtendedColumn> fields,
         ExtendedColumn.SiteColumns? siteColumns, RecordTimeConverter times, ColumnReadAccess access,
         IReadOnlySet<string>? grid = null, RecordUser gridRoles = RecordUser.All, LinkTitles? linkTitles = null,
+        ReadResponseShape? shape = null,
         RecordUser? currentRecordUsers = null)
     {
         var recordUsers = (RecordUser)Convert.ToInt32(reader.GetValue(10)) & gridRoles;
@@ -501,11 +526,16 @@ public sealed partial class PleasanterDbClient(
             Visible("Title") && !reader.IsDBNull(1) ? reader.GetString(1) : null,
             Visible("CreatedTime") ? times.Convert(reader.GetDateTime(2)) : null,
             Visible("UpdatedTime") ? times.Convert(reader.GetDateTime(3)) : null);
-        return siteColumns is null ? record : record with
+        if (siteColumns is not null)
         {
-            Fields = ExtendedColumn.ReadFields(reader, fields, siteColumns, times, access, recordUsers,
-                firstOrdinal: 11, savedGrid: grid is not null, linkTitles: linkTitles, currentRecordUsers: currentRecordUsers)
-        };
+            record = record with
+            {
+                Fields = ExtendedColumn.ReadFields(reader, fields, siteColumns, times, access, recordUsers,
+                    firstOrdinal: 11, savedGrid: grid is not null, linkTitles: linkTitles, currentRecordUsers: currentRecordUsers)
+            };
+        }
+        shape?.Capture(reader, record, idColumn, fields, Visible);
+        return record;
 
         bool Visible(string column) => (grid is null || grid.Contains(column)) && access.Allows(column, recordUsers, currentRecordUsers);
     }
