@@ -158,6 +158,18 @@ var record = await client.ReadRecordAsync(
 
 サイトまたは対象レコードに読取り権限がある場合に、閲覧可能な項目を返します。対象サイトにレコードが存在しない場合や、閲覧できない場合は `null` を返します。HTTP API に組み込む場合は、一覧の `NotFound` と個別取得の `null` を HTTP 404 に対応させます。
 
+### 添付ファイルの取得
+
+```csharp
+var attachment = await client.ReadAttachmentAsync(
+    new PleasanterUser(verifiedTenantId, verifiedUserId),
+    siteId, fileGuid, cancellationToken);
+```
+
+対象は、接続を許可したサイトの現行レコードで、閲覧できる添付項目に登録されている DB 内のファイルです。ファイル名、サイズ、コンテンツタイプとバイト列を返します。存在しない GUID、差し替えられた添付、削除済みの添付、閲覧権限のないレコードや項目には `null` を返します。
+
+ファイル本体はメモリに読み込みます。DB 外にあるファイルや本文・説明・コメントに貼り付けた画像には標準 API を、ストリーミングには Pleasanter のダウンロード機能を利用してください。DB ロールには添付項目の列と `Binaries` の `BinaryId`、`ReferenceId`、`TenantId`、`BinaryType`、`Guid`、`FileName`、`Size`、`ContentType`、`Bin` の SELECT 権限が必要です。 [Pleasanter の添付ファイル取得](https://pleasanter.org/ja/manual/developers-guide/api/table-operations/api-attachment-get/)
+
 参照（2026-12-28） [Pleasanter のアクセス制御](https://pleasanter.org/ja/manual/users-guide/access-control/access-controls/) · [SQL Server のスナップショット設定](https://learn.microsoft.com/en-us/sql/t-sql/statements/alter-database-transact-sql-set-options) · [SQL Server の CURRENT_TIMEZONE_ID](https://learn.microsoft.com/en-us/sql/t-sql/functions/current-timezone-id-transact-sql) · [PostgreSQL のタイムゾーン設定](https://www.postgresql.org/docs/current/runtime-config-client.html)
 
 参照（2026-12-28） [Pleasanter の項目拡張](https://pleasanter.org/ja/manual/products-info/enterprise-edition/columns-expansion/) · [PostgreSQL の COLUMNS](https://www.postgresql.org/docs/current/infoschema-columns.html) · [SQL Server の COLUMNS](https://learn.microsoft.com/en-us/sql/relational-databases/system-information-schema-views/columns-transact-sql) · [MySQL の COLUMNS](https://dev.mysql.com/doc/refman/8.0/en/information-schema-columns-table.html) · [MySQL の JSON_TABLE](https://dev.mysql.com/doc/refman/8.0/en/json-table-functions.html)
