@@ -184,12 +184,16 @@ internal sealed class LinkTitles
             var target = Allowed(site.Access, targetColumns, last.Alias);
             if (target is not null)
             {
-                foreach (var step in path)
+                var multiple = path.Any(step => step.Multiple);
+                if (!multiple)
                 {
-                    joinedSteps.TryAdd(step.Alias, step);
+                    foreach (var step in path)
+                    {
+                        joinedSteps.TryAdd(step.Alias, step);
+                    }
                 }
                 joinedPlans[field.Name] = new(field, site, last.Alias,
-                    $"""{last.Alias}."{site.IdColumn}" IS NOT NULL AND {source} AND {target}""");
+                    $"""{last.Alias}."{site.IdColumn}" IS NOT NULL AND {source} AND {target}""", multiple ? path : null);
             }
         }
     }
@@ -213,7 +217,8 @@ internal sealed class LinkTitles
                 alias = $"linked{joinedAliases.Count}";
                 joinedAliases.Add(key, alias);
             }
-            path.Add(new(alias, target, parentAlias, parent, hop.Column, access));
+            var configuration = (parent?.Links ?? links)[hop.Column.Name];
+            path.Add(new(alias, target, parentAlias, parent, hop.Column, access, configuration.Multiple));
             parent = target;
             parentAlias = alias;
         }
@@ -223,31 +228,125 @@ internal sealed class LinkTitles
     public IEnumerable<(PleasanterTable Table, ExtendedColumn Column)> StorageColumns() => joinedPlans.Values
         .SelectMany(plan => plan.Field.Storage.StorageColumns().Select(column =>
             (plan.Site.Kind, column)))
-        .Concat(joinedSteps.Values.Where(step => step.Parent is not null)
+        .Concat(joinedSteps.Values.Concat(joinedPlans.Values.SelectMany(plan => plan.MultiplePath ?? []))
+            .Where(step => step.Parent is not null)
             .Select(step => (step.Parent!.Kind, step.Column)));
 
     public IEnumerable<string> NullableNumbers() => joinedPlans.Values
         .Where(plan => plan.Field.Storage.Kind == "Num" && plan.Site.NullableNumbers.Contains(plan.Field.Storage.Name))
         .Select(plan => plan.Field.Name);
 
-    public string Joins(string prefix) => string.Join(" ", joinedSteps.Values.Select(step =>
-        $"""
-        LEFT JOIN {prefix}"{step.Site.Table}" {step.Alias}
+    public string Joins(string prefix) => string.Join(" ", joinedSteps.Values.Select(step => Join(step, prefix, outer: true)));
+
+    private string Join(JoinStep step, string prefix, bool outer, string? selection = null)
+    {
+        var value = selection is null ? $"""{step.ParentAlias}."{step.Column.Name}" """.TrimEnd() : $"{selection}.value";
+        return $"""
+        {(outer ? "LEFT JOIN" : "JOIN")} {prefix}"{step.Site.Table}" {step.Alias}
             ON {step.Alias}."SiteId" = {siteParameters[step.Site.Id]}
-            AND {step.Alias}."{step.Site.IdColumn}" = {AsId($"""{step.ParentAlias}."{step.Column.Name}" """.TrimEnd())}
+            AND {step.Alias}."{step.Site.IdColumn}" = {AsId(value)}
             AND {step.Access}
             AND EXISTS (SELECT 1 FROM link_records lr WHERE lr."SiteId" = {step.Alias}."SiteId"
                 AND lr."ReferenceId" = {step.Alias}."{step.Site.IdColumn}")
             AND EXISTS (SELECT 1 FROM {prefix}"Links" le
                 WHERE le."SourceId" = {(step.Parent is null ? "@site" : siteParameters[step.Parent.Id])}
                 AND le."DestinationId" = {step.Alias}."SiteId")
-        """));
+        """;
+    }
+
+    public bool ProjectsMultiple(string name) => joinedPlans.GetValueOrDefault(name)?.MultiplePath is not null;
+
+    public string FilterJoined(string name, string expression)
+    {
+        if (!ProjectsMultiple(name))
+        {
+            return $"({FieldVisible(name)} AND {expression})";
+        }
+        var from = MultipleFrom(name);
+        // MySQL は相関した JSON_TABLE を展開するフィルタでセミ結合への変換を避ける。
+        return dbms == PleasanterDbms.MySql
+            ? $"(SELECT 1 {from} AND {expression} LIMIT 1) IS NOT NULL"
+            : $"EXISTS (SELECT 1 {from} AND {expression})";
+    }
+
+    public string SortJoined(string name)
+    {
+        if (!ProjectsMultiple(name))
+        {
+            return ProjectedValue(name);
+        }
+        var order = string.Join(", ", Positions(name));
+        return dbms == PleasanterDbms.SqlServer
+            ? $"(SELECT TOP (1) {FieldValue(name)} {MultipleFrom(name)} ORDER BY {order})"
+            : $"(SELECT {FieldValue(name)} {MultipleFrom(name)} ORDER BY {order} LIMIT 1)";
+    }
+
+    private string MultipleValue(string name)
+    {
+        var positions = Positions(name);
+        var position = positions.Length == 1 ? PadPosition(positions[0]) : $"CONCAT({string.Join(", ", positions.Select(PadPosition))})";
+        var value = FieldValue(name);
+        if (joinedPlans[name].Field.Storage.Kind == "Check")
+        {
+            var truth = dbms == PleasanterDbms.PostgreSql ? "TRUE" : "1";
+            value = $"CASE WHEN {value} IS NULL THEN NULL WHEN {value} = {truth} THEN 1 ELSE 0 END";
+        }
+        var from = MultipleFrom(name);
+        return dbms switch
+        {
+            PleasanterDbms.PostgreSql => $"""
+                (SELECT CAST(json_agg(json_build_object('Position', {position}, 'Value', {value})) AS text) {from})
+                """,
+            PleasanterDbms.SqlServer => $"""
+                (SELECT {position} AS "Position", {value} AS "Value" {from} FOR JSON PATH, INCLUDE_NULL_VALUES)
+                """,
+            _ => $"""
+                (SELECT CAST(JSON_ARRAYAGG(JSON_OBJECT('Position', {position}, 'Value', {value})) AS CHAR) {from})
+                """
+        };
+    }
+
+    private string PadPosition(string value) => dbms == PleasanterDbms.SqlServer
+        ? $"RIGHT(CONCAT('0000000000', {value}), 10)"
+        : $"LPAD(CAST({value} AS {(dbms == PleasanterDbms.MySql ? "CHAR" : "text")}), 10, '0')";
+
+    private string[] Positions(string name) => joinedPlans[name].MultiplePath!.Where(step => step.Multiple)
+        .Select(step => dbms == PleasanterDbms.SqlServer
+            ? $"CONVERT(int, {step.Alias}Selection.[key])" : $"{step.Alias}Selection.position").ToArray();
+
+    private string MultipleFrom(string name)
+    {
+        var parts = new List<string> { "FROM (SELECT 1 AS root) seed" };
+        foreach (var step in joinedPlans[name].MultiplePath!)
+        {
+            string? selection = null;
+            if (step.Multiple)
+            {
+                selection = $"{step.Alias}Selection";
+                var value = $"""{step.ParentAlias}."{step.Column.Name}" """.TrimEnd();
+                var expand = dbms switch
+                {
+                    PleasanterDbms.PostgreSql => "CROSS JOIN LATERAL",
+                    PleasanterDbms.SqlServer => "CROSS APPLY",
+                    _ => "CROSS JOIN"
+                };
+                parts.Add($"{expand} {SelectionRows(value, selection)}");
+            }
+            parts.Add(Join(step, "/*LINK_SCHEMA*/", outer: false, selection));
+        }
+        return $"{string.Join(" ", parts)} WHERE {FieldVisible(name)}";
+    }
 
     public string FieldVisible(string name) => joinedPlans.TryGetValue(name, out var plan) ? plan.Visible : "1 = 0";
 
-    public string ProjectedValue(string name) => joinedPlans.ContainsKey(name)
-        ? $"CASE WHEN {FieldVisible(name)} THEN {FieldValue(name)} END"
-        : "NULL";
+    public string ProjectedValue(string name)
+    {
+        if (!joinedPlans.ContainsKey(name))
+        {
+            return "NULL";
+        }
+        return ProjectsMultiple(name) ? MultipleValue(name) : $"CASE WHEN {FieldVisible(name)} THEN {FieldValue(name)} END";
+    }
 
     public string FieldValue(string name)
     {
@@ -299,28 +398,12 @@ internal sealed class LinkTitles
                 """;
         }
 
-        var raw = dbms == PleasanterDbms.SqlServer ? $"CONVERT(nvarchar(max), {value})" : value;
         var fallback = $"""
             CASE WHEN (SELECT COUNT(*) FROM link_access ls
                 WHERE ls."SiteId" IN ({SiteList(link)}) AND (ls."PermissionMask" & 1) = 1) = {link.SiteIds.Count}
                 AND COALESCE(entry.value, '') <> '' THEN CONCAT('? ', entry.value) ELSE entry.value END
             """;
-        var from = dbms switch
-        {
-            PleasanterDbms.PostgreSql => $$"""
-                json_array_elements_text(CASE WHEN {{raw}} ~ '^[[:space:]]*\[([[:space:]]*("([^"\x5c]|\x5c.)*"|[0-9]+)[[:space:]]*(,[[:space:]]*("([^"\x5c]|\x5c.)*"|[0-9]+)[[:space:]]*)*)?[[:space:]]*\][[:space:]]*$'
-                    THEN CAST({{raw}} AS json) ELSE json_build_array(COALESCE({{raw}}, '')) END) WITH ORDINALITY AS entry(value, position)
-                """,
-            PleasanterDbms.SqlServer => $"""
-                OPENJSON(CASE WHEN ISJSON({raw}) = 1 AND LEFT(LTRIM({raw}), 1) = '['
-                    THEN {raw} ELSE CONCAT('[', '"', STRING_ESCAPE(COALESCE({raw}, ''), 'json'), '"', ']') END) entry
-                """,
-            _ => $"""
-                JSON_TABLE(CASE WHEN JSON_VALID({raw}) AND LEFT(LTRIM({raw}), 1) = '['
-                    THEN {raw} ELSE JSON_ARRAY(COALESCE({raw}, '')) END, '$[*]' COLUMNS (position FOR ORDINALITY, value VARCHAR(1024) PATH '$')) entry
-                """
-        };
-        var join = $"""FROM {from} LEFT JOIN link_items lt ON {Target(link, "entry.value")}""";
+        var join = $"""FROM {SelectionRows(value, "entry")} LEFT JOIN link_items lt ON {Target(link, "entry.value")}""";
         return dbms switch
         {
             PleasanterDbms.PostgreSql => $"""
@@ -334,6 +417,26 @@ internal sealed class LinkTitles
             _ => $"""
                 (SELECT CAST(JSON_ARRAYAGG(JSON_OBJECT('Position', entry.position, 'Text', COALESCE(lt."Title", {fallback}))) AS CHAR)
                  {join}) AS "{name}"
+                """
+        };
+    }
+
+    private string SelectionRows(string value, string alias)
+    {
+        var raw = dbms == PleasanterDbms.SqlServer ? $"CONVERT(nvarchar(max), {value})" : value;
+        return dbms switch
+        {
+            PleasanterDbms.PostgreSql => $$"""
+                json_array_elements_text(CASE WHEN {{raw}} ~ '^[[:space:]]*\[([[:space:]]*("([^"\x5c]|\x5c.)*"|[0-9]+)[[:space:]]*(,[[:space:]]*("([^"\x5c]|\x5c.)*"|[0-9]+)[[:space:]]*)*)?[[:space:]]*\][[:space:]]*$'
+                    THEN CAST({{raw}} AS json) ELSE json_build_array(COALESCE({{raw}}, '')) END) WITH ORDINALITY AS {{alias}}(value, position)
+                """,
+            PleasanterDbms.SqlServer => $"""
+                OPENJSON(CASE WHEN ISJSON({raw}) = 1 AND LEFT(LTRIM({raw}), 1) = '['
+                    THEN {raw} ELSE CONCAT('[', '"', STRING_ESCAPE(COALESCE({raw}, ''), 'json'), '"', ']') END) {alias}
+                """,
+            _ => $"""
+                JSON_TABLE(CASE WHEN JSON_VALID({raw}) AND LEFT(LTRIM({raw}), 1) = '['
+                    THEN {raw} ELSE JSON_ARRAY(COALESCE({raw}, '')) END, '$[*]' COLUMNS (position FOR ORDINALITY, value VARCHAR(1024) PATH '$')) {alias}
                 """
         };
     }
@@ -380,7 +483,7 @@ internal sealed class LinkTitles
         public string IdColumn => Table == "Issues" ? "IssueId" : "ResultId";
         public PleasanterTable Kind => Table == "Issues" ? PleasanterTable.Issues : PleasanterTable.Results;
     }
-    private sealed record FieldPlan(LinkedField Field, Site Site, string Alias, string Visible);
-    private sealed record JoinStep(string Alias, Site Site, string ParentAlias, Site? Parent, ExtendedColumn Column, string Access);
+    private sealed record FieldPlan(LinkedField Field, Site Site, string Alias, string Visible, IReadOnlyList<JoinStep>? MultiplePath);
+    private sealed record JoinStep(string Alias, Site Site, string ParentAlias, Site? Parent, ExtendedColumn Column, string Access, bool Multiple);
     private sealed record Selection(int Position, string Text);
 }

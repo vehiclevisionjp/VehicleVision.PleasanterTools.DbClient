@@ -73,7 +73,7 @@ internal sealed class ReadQuery
             ? ", " + string.Join(", ", fields.Select(field => field.Joined is not null
                 ? $"""{titles!.ProjectedValue(field.Name)} AS "{titles.FieldAlias(field.Name)}" """
                 : titles?.Display(field.Name) ?? field.SqlProjection))
-                + string.Concat(fields.Where(field => field.Joined is not null).Select(field =>
+                + string.Concat(fields.Where(field => field.Joined is not null && !titles!.ProjectsMultiple(field.Name)).Select(field =>
                     $""", CASE WHEN {titles!.FieldVisible(field.Name)} THEN 1 ELSE 0 END AS "{titles.VisibilityAlias(field.Name)}" """))
             : "";
         var sql = template.Authorization;
@@ -95,7 +95,7 @@ internal sealed class ReadQuery
             .Replace("/*OUTER_ORDER*/", view?.OrderBy ?? """page."RecordId" """, StringComparison.Ordinal)
             .Replace("/*VIEW_STATUS*/", view is null ? "" : "CASE WHEN EXISTS (SELECT 1 FROM view_current) THEN 1 ELSE 0 END,",
                 StringComparison.Ordinal);
-        return Quote(sql);
+        return Quote(sql.Replace("/*LINK_SCHEMA*/", template.SchemaPrefix, StringComparison.Ordinal));
     }
 
     private string Quote(string sql) => mysql ? sql.Replace('"', '`') : sql;

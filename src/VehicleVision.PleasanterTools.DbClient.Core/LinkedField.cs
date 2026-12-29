@@ -5,7 +5,7 @@ namespace VehicleVision.PleasanterTools.DbClient;
 internal sealed record LinkHop(ExtendedColumn Column, long SiteId)
 {
     public bool IsConfigured(IReadOnlyDictionary<string, SavedLink> links) =>
-        links.TryGetValue(Column.Name, out var link) && !link.Multiple && link.SiteIds.Contains(SiteId);
+        links.TryGetValue(Column.Name, out var link) && link.SiteIds.Contains(SiteId);
 }
 
 internal sealed record LinkedField(string Name, IReadOnlyList<LinkHop> Path, ExtendedColumn Storage)
@@ -41,7 +41,7 @@ internal sealed record LinkedField(string Name, IReadOnlyList<LinkHop> Path, Ext
         var column = ExtendedColumn.Parse(step[..tilde]);
         if (column.Kind != "Class")
         {
-            throw new NotSupportedException("単一選択の分類項目からリンクした列を指定してください。");
+            throw new NotSupportedException("分類項目からリンクした列を指定してください。");
         }
         return new(column, site);
     }
