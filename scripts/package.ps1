@@ -12,20 +12,22 @@ $zipName = "VehicleVision.PleasanterTools.DbClient-$zipVersion-portable.zip"
 if ($Version) { $versionArguments = @("-p:Version=$Version") }
 dotnet pack $project -c Release --no-restore -o $appDirectory @versionArguments
 if ($LASTEXITCODE -ne 0) { throw '配布物の生成に失敗しました。' }
-foreach ($file in @('LICENSE', 'LICENSING.md', 'LICENSE-COMMERCIAL.md', 'NOTICE', 'README.md')) {
+$documents = @('LICENSE', 'LICENSING.md', 'LICENSE-COMMERCIAL.md', 'NOTICE', 'README.md')
+foreach ($file in $documents) {
     Copy-Item -LiteralPath (Join-Path $repoRoot $file) -Destination $appDirectory
 }
-Copy-Item -LiteralPath (Join-Path $repoRoot '_documents') -Destination $appDirectory -Recurse
-$forbidden = Get-ChildItem -LiteralPath $appDirectory -Recurse -File -Force | Where-Object {
-    $_.Name -in @('appsettings.Local.json', '.env', '.gitmodules', '.git') -or
-    $_.Extension -in @('.pfx', '.pem', '.key', '.pdb') -or $_.FullName -match '[/\\](_reference|\.git)[/\\]'
-}
-if ($forbidden) { throw '配布対象外の設定・秘密・参照ソース・Git メタデータ・pdb が検出されました。' }
 $commit = git -C $repoRoot rev-parse HEAD
 if ($LASTEXITCODE -ne 0) { throw 'ソースのコミットを確認できません。' }
 Set-Content -LiteralPath (Join-Path $appDirectory 'BUILD.txt') -Value @(
     "Commit: $commit", "Source: https://github.com/vehiclevisionjp/VehicleVision.PleasanterTools.DbClient/tree/$commit"
 ) -Encoding utf8
+$packages = @(Get-ChildItem -LiteralPath $appDirectory -File -Filter 'VehicleVision.PleasanterTools.DbClient.*.nupkg')
+if ($packages.Count -ne 1) { throw 'DbClient の NuGet パッケージが一つだけ必要です。' }
+$allowedFiles = $documents + @('BUILD.txt', $packages[0].Name)
+$entries = Get-ChildItem -LiteralPath $appDirectory -Force
+if ($entries.PSIsContainer -contains $true -or (Compare-Object $allowedFiles $entries.Name -CaseSensitive)) {
+    throw '配布 ZIP の内容が許可リストと一致しません。'
+}
 $zipPath = Join-Path $packageRoot $zipName
 [System.IO.Compression.ZipFile]::CreateFromDirectory($appDirectory, $zipPath)
 $checksumPath = "$zipPath.sha256"

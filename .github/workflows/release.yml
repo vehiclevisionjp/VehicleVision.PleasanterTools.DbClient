@@ -16,6 +16,10 @@ on:
         description: '対象タグ（vX.Y.Z）。dry-run は省略可'
         type: string
         required: false
+      publish_nuget:
+        description: '既存の GitHub リリースの ZIP から NuGet パッケージを公開する（タグ必須）'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -24,10 +28,12 @@ concurrency:
 jobs:
   verify:
     name: verify
+    if: github.event_name != 'workflow_dispatch' || !inputs.publish_nuget
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
       tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
       prerelease: ${{ steps.check.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v7
@@ -98,6 +104,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
           PRERELEASE: ${{ needs.verify.outputs.prerelease }}
         run: |
           set -euo pipefail
@@ -113,10 +120,74 @@ jobs:
             echo
             echo '## 導入'
             echo
-            echo "ZIP を展開し、中の NuGet パッケージを .NET 10 アプリから参照してください。利用方法は同梱の README.md にあります。"
+            echo "[NuGet.org のパッケージページ](https://www.nuget.org/packages/VehicleVision.PleasanterTools.DbClient/$RELEASE_VERSION) に公開されたら、.NET 10 プロジェクトのディレクトリで次のコマンドを実行します。"
+            echo
+            echo '```sh'
+            printf 'dotnet add package VehicleVision.PleasanterTools.DbClient --version %s\n' "$RELEASE_VERSION"
+            echo '```'
+            echo
+            echo 'ZIP から導入する場合は、配布物を展開し、同梱の NuGet パッケージを .NET 10 アプリから参照してください。利用方法は同梱の README.md にあります。'
             echo
             echo 'AGPL-3.0-or-later と商用ライセンスのデュアルライセンス（草案。LICENSING.md、LICENSE-COMMERCIAL.md を参照）。AGPL 側のソースは同じタグから取得できます。依存のライセンスは NOTICE を参照してください。'
           } > release-notes.md
           args=("$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --notes-file release-notes.md)
           if [ "$PRERELEASE" = 'true' ]; then args+=(--prerelease); fi
           gh release create "${args[@]}" release-assets/*.zip release-assets/*.zip.sha256 LICENSE NOTICE
+  publish-nuget:
+    name: NuGet.org への公開
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_nuget && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: 公開済みリリースの NuGet パッケージを取り出す
+        id: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo '::error::正式版のタグ（vX.Y.Z）を指定してください。'
+            exit 1
+          fi
+          if [[ $(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease') != false ]]; then
+            echo '::error::公開済みの正式リリースを指定してください。'
+            exit 1
+          fi
+          version=${RELEASE_TAG#v}
+          zip="VehicleVision.PleasanterTools.DbClient-$version-portable.zip"
+          package="VehicleVision.PleasanterTools.DbClient.$version.nupkg"
+          cd "$RUNNER_TEMP"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$zip" --pattern "$zip.sha256"
+          read -r checksum _ < "$zip.sha256" || [[ -n "$checksum" ]]
+          [[ "$checksum" =~ ^[[:xdigit:]]{64}$ ]]
+          printf '%s  %s\n' "$checksum" "$zip" | sha256sum --check --strict
+          unzip -p "$zip" "$package" > "$package"
+          printf 'path=%s/%s\n' "$RUNNER_TEMP" "$package" >> "$GITHUB_OUTPUT"
+      - name: NuGet.org の公開ユーザーを確認する
+        env:
+          NUGET_ORG_USER: ${{ vars.NUGET_ORG_USER }}
+        run: |
+          if [[ -z "$NUGET_ORG_USER" ]]; then
+            echo '::error::組織の変数 NUGET_ORG_USER をこのリポジトリに共有してください。'
+            exit 1
+          fi
+      - uses: actions/setup-dotnet@v6
+        if: '!inputs.dry_run'
+        with:
+          dotnet-version: '10.0.x'
+      - name: NuGet.org にログインする
+        if: '!inputs.dry_run'
+        id: nuget-login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: ${{ vars.NUGET_ORG_USER }}
+      - name: NuGet.org に公開する
+        if: '!inputs.dry_run'
+        env:
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+          PACKAGE_PATH: ${{ steps.package.outputs.path }}
+        run: dotnet nuget push "$PACKAGE_PATH" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
