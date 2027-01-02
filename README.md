@@ -2,6 +2,16 @@
 
 Pleasanter の期限付きテーブル（`Issues`）と記録テーブル（`Results`）から、ログイン済み利用者に読取り権限があるレコードを取得する .NET 10 ライブラリです。PostgreSQL、SQL Server、MySQL に対応します。
 
+## インストール
+
+.NET 10 プロジェクトのディレクトリで次のコマンドを実行します。[NuGet.org のパッケージページ](https://www.nuget.org/packages/VehicleVision.PleasanterTools.DbClient/0.1.0)
+
+```sh
+dotnet add package VehicleVision.PleasanterTools.DbClient --version 0.1.0
+```
+
+## 基本的な使い方
+
 ```csharp
 using VehicleVision.PleasanterTools.DbClient;
 
