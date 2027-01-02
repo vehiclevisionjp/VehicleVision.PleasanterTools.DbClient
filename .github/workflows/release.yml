@@ -33,6 +33,7 @@ jobs:
     timeout-minutes: 20
     outputs:
       tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
       prerelease: ${{ steps.check.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v7
@@ -103,6 +104,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
           PRERELEASE: ${{ needs.verify.outputs.prerelease }}
         run: |
           set -euo pipefail
@@ -118,7 +120,13 @@ jobs:
             echo
             echo '## 導入'
             echo
-            echo "ZIP を展開し、中の NuGet パッケージを .NET 10 アプリから参照してください。利用方法は同梱の README.md にあります。"
+            echo "[NuGet.org のパッケージページ](https://www.nuget.org/packages/VehicleVision.PleasanterTools.DbClient/$RELEASE_VERSION) に公開されたら、.NET 10 プロジェクトのディレクトリで次のコマンドを実行します。"
+            echo
+            echo '```sh'
+            printf 'dotnet add package VehicleVision.PleasanterTools.DbClient --version %s\n' "$RELEASE_VERSION"
+            echo '```'
+            echo
+            echo 'ZIP から導入する場合は、配布物を展開し、同梱の NuGet パッケージを .NET 10 アプリから参照してください。利用方法は同梱の README.md にあります。'
             echo
             echo 'AGPL-3.0-or-later と商用ライセンスのデュアルライセンス（草案。LICENSING.md、LICENSE-COMMERCIAL.md を参照）。AGPL 側のソースは同じタグから取得できます。依存のライセンスは NOTICE を参照してください。'
           } > release-notes.md
