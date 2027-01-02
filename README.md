@@ -4,10 +4,10 @@ Pleasanter の期限付きテーブル（`Issues`）と記録テーブル（`Res
 
 ## インストール
 
-.NET 10 プロジェクトのディレクトリで次のコマンドを実行します。[NuGet.org のパッケージページ](https://www.nuget.org/packages/VehicleVision.PleasanterTools.DbClient/0.1.1)
+.NET 10 プロジェクトのディレクトリで次のコマンドを実行します。[NuGet.org のパッケージページ](https://www.nuget.org/packages/VehicleVision.PleasanterTools.DbClient/0.1.2)
 
 ```sh
-dotnet add package VehicleVision.PleasanterTools.DbClient --version 0.1.1
+dotnet add package VehicleVision.PleasanterTools.DbClient --version 0.1.2
 ```
 
 ## 基本的な使い方

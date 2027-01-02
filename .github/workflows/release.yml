@@ -135,26 +135,33 @@ jobs:
           gh release create "${args[@]}" release-assets/*.zip release-assets/*.zip.sha256 LICENSE NOTICE
   publish-nuget:
     name: NuGet.org への公開
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_nuget && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    needs: [verify, publish]
+    if: >-
+      !cancelled() &&
+      ((github.event_name == 'push' && github.event.repository.visibility == 'public' && needs.publish.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish_nuget && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
       id-token: write
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      dll_sha256: ${{ steps.package.outputs.dll_sha256 }}
     steps:
       - name: 公開済みリリースの NuGet パッケージを取り出す
         id: package
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_TAG: ${{ github.event_name == 'push' && needs.verify.outputs.tag || inputs.release_tag }}
         run: |
           set -euo pipefail
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo '::error::正式版のタグ（vX.Y.Z）を指定してください。'
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo '::error::タグ（vX.Y.Z または vX.Y.Z-rc.1）を指定してください。'
             exit 1
           fi
-          if [[ $(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease') != false ]]; then
-            echo '::error::公開済みの正式リリースを指定してください。'
+          if [[ $(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft') != false ]]; then
+            echo '::error::公開済みのリリースを指定してください。'
             exit 1
           fi
           version=${RELEASE_TAG#v}
@@ -166,6 +173,8 @@ jobs:
           [[ "$checksum" =~ ^[[:xdigit:]]{64}$ ]]
           printf '%s  %s\n' "$checksum" "$zip" | sha256sum --check --strict
           unzip -p "$zip" "$package" > "$package"
+          dll_checksum=$(unzip -p "$package" 'lib/net10.0/VehicleVision.PleasanterTools.DbClient.Core.dll' | sha256sum | cut -d ' ' -f 1)
+          printf 'version=%s\ndll_sha256=%s\n' "$version" "$dll_checksum" >> "$GITHUB_OUTPUT"
           printf 'path=%s/%s\n' "$RUNNER_TEMP" "$package" >> "$GITHUB_OUTPUT"
       - name: NuGet.org の公開ユーザーを確認する
         env:
@@ -176,18 +185,80 @@ jobs:
             exit 1
           fi
       - uses: actions/setup-dotnet@v6
-        if: '!inputs.dry_run'
+        if: github.event_name == 'push' || !inputs.dry_run
         with:
           dotnet-version: '10.0.x'
       - name: NuGet.org にログインする
-        if: '!inputs.dry_run'
+        if: github.event_name == 'push' || !inputs.dry_run
         id: nuget-login
         uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
         with:
           user: ${{ vars.NUGET_ORG_USER }}
       - name: NuGet.org に公開する
-        if: '!inputs.dry_run'
+        if: github.event_name == 'push' || !inputs.dry_run
         env:
           NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
           PACKAGE_PATH: ${{ steps.package.outputs.path }}
-        run: dotnet nuget push "$PACKAGE_PATH" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
+        run: dotnet nuget push "$PACKAGE_PATH" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+  verify-nuget-install:
+    name: NuGet.org からの導入確認
+    needs: publish-nuget
+    if: github.event_name == 'push' || !inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+      - name: 公開版を新規プロジェクトに導入する
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.publish-nuget.outputs.version }}
+          EXPECTED_DLL_SHA256: ${{ needs.publish-nuget.outputs.dll_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packageId = 'VehicleVision.PleasanterTools.DbClient'
+          $packageKey = $packageId.ToLowerInvariant()
+          $version = $env:RELEASE_VERSION.ToLowerInvariant()
+          $source = 'https://api.nuget.org/v3/index.json'
+          # 受理から v3 フィードに反映されるまで待つ。
+          Write-Host "NuGet.org で $packageId $version が配信されるのを待ちます。"
+          for ($attempt = 1; $attempt -le 40; $attempt++) {
+              $index = Invoke-RestMethod "https://api.nuget.org/v3-flatcontainer/$packageKey/index.json?check=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" -SkipHttpErrorCheck -StatusCodeVariable status -TimeoutSec 10
+              if ($status -eq 200 -and $version -in $index.versions) { break }
+              if ($attempt -eq 40) { throw "NuGet.org のインデックスに $version が反映されませんでした。" }
+              Start-Sleep -Seconds 15
+          }
+
+          $project = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'nuget-install-check')
+          Set-Location -LiteralPath $project.FullName
+          $env:NUGET_PACKAGES = Join-Path $env:RUNNER_TEMP 'nuget-install-packages'
+          $env:NUGET_HTTP_CACHE_PATH = Join-Path $env:RUNNER_TEMP 'nuget-install-http-cache'
+          dotnet new console --framework net10.0 --no-restore
+          if ($LASTEXITCODE -ne 0) { throw '検証用プロジェクトを作成できません。' }
+          @"
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="nuget.org" value="$source" />
+            </packageSources>
+          </configuration>
+          "@ | Set-Content -LiteralPath NuGet.Config
+          @'
+          using VehicleVision.PleasanterTools.DbClient;
+          Console.WriteLine(typeof(PleasanterDbClient).Assembly.GetName().Name);
+          '@ | Set-Content -LiteralPath Program.cs
+          dotnet add package $packageId --version $version
+          if ($LASTEXITCODE -ne 0) { throw 'NuGet.org からインストールできません。' }
+          dotnet run --no-restore
+          if ($LASTEXITCODE -ne 0) { throw '検証用プロジェクトを実行できません。' }
+
+          $installed = Join-Path $env:NUGET_PACKAGES "$packageKey/$version"
+          $metadata = Get-Content -LiteralPath (Join-Path $installed '.nupkg.metadata') -Raw | ConvertFrom-Json
+          $dll = Join-Path $installed 'lib/net10.0/VehicleVision.PleasanterTools.DbClient.Core.dll'
+          $checksum = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash
+          if ($metadata.source -ne $source -or $checksum -ne $env:EXPECTED_DLL_SHA256) {
+              throw '取得元または DLL の SHA-256 が公開済み ZIP の検証結果と一致しません。'
+          }
+          Write-Host 'NuGet.org からの導入と DLL の SHA-256 を確認しました。'
